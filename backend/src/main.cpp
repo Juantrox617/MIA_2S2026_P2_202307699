@@ -1,12 +1,48 @@
 #include <crow.h>
+#include <crow/middlewares/cors.h>
 
 #include "commands/command_executor.hpp"
 
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
 #include <string>
 
 int main() {
-    crow::SimpleApp app;
+    int puerto = 18080;
+    if (const char* valorPuerto = std::getenv("PORT"); valorPuerto && *valorPuerto) {
+        const std::string textoPuerto(valorPuerto);
+        const auto resultado = std::from_chars(
+            textoPuerto.data(),
+            textoPuerto.data() + textoPuerto.size(),
+            puerto
+        );
+        if (resultado.ec != std::errc{}
+            || resultado.ptr != textoPuerto.data() + textoPuerto.size()
+            || puerto < 1 || puerto > 65535) {
+            std::cerr << "Error: PORT debe ser un entero entre 1 y 65535.\n";
+            return 1;
+        }
+    }
+
+    crow::App<crow::CORSHandler> app;
     commands::CommandExecutor executor;
+
+    const char* origenConfigurado = std::getenv("FRONTEND_ORIGIN");
+    const std::string origenFrontend = origenConfigurado && *origenConfigurado
+        ? origenConfigurado
+        : "http://localhost:5173";
+
+    app.get_middleware<crow::CORSHandler>()
+        .global()
+        .origin(origenFrontend)
+        .methods(
+            crow::HTTPMethod::GET,
+            crow::HTTPMethod::POST,
+            crow::HTTPMethod::OPTIONS
+        )
+        .headers("Content-Type");
 
     CROW_ROUTE(app, "/api/health")([] {
         crow::json::wvalue response;
@@ -41,5 +77,5 @@ int main() {
             return crow::response(crow::status::OK, response);
         });
 
-    app.port(18080).multithreaded().run();
+    app.port(static_cast<std::uint16_t>(puerto)).multithreaded().run();
 }
