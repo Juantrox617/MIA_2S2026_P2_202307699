@@ -1,0 +1,67 @@
+#pragma once
+
+#include "auth/session.hpp"
+#include "commands/command_parser.hpp"
+#include "disk/disk_structures.hpp"
+#include "mount/mount_manager.hpp"
+
+#include <optional>
+#include <string>
+
+struct FilesystemResult {
+    bool success{};
+    std::string message;
+};
+
+struct FileReadResult {
+    bool success{};
+    std::string message;
+    std::string content;
+    Inode inode{};
+    int inodeIndex{-1};
+};
+
+class FilesystemManager {
+public:
+    FilesystemResult executeMkfs(
+        const commands::Command& command,
+        const MountManager& mountManager
+    ) const;
+    std::optional<Superblock> readSuperblock(
+        const MountedPartition& partition
+    ) const;
+    FileReadResult readFile(
+        const MountedPartition& partition,
+        const std::string& path
+    ) const;
+    FilesystemResult writeFile(
+        const MountedPartition& partition,
+        int inodeIndex,
+        const std::string& content
+    ) const;
+    FilesystemResult executeCat(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
+    FilesystemResult executeMkfile(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
+    FilesystemResult executeMkdir(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
+
+private:
+    FilesystemResult formatExt2(const MountedPartition& partition) const;
+    bool canRead(const Inode& inode, const SessionInfo& session) const;
+    bool updateAccessTime(
+        const MountedPartition& partition,
+        const Superblock& superblock,
+        int inodeIndex,
+        Inode inode
+    ) const;
+};

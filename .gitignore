@@ -1,0 +1,14 @@
+backend/build*/
+frontend/node_modules/
+frontend/dist/
+*.mia
+reports/
+.vscode/
+.idea/
+.DS_Store
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+!.env.production.example
