@@ -70,10 +70,24 @@ int main() {
                 return crow::response(crow::status::BAD_REQUEST, response);
             }
 
-            const commands::ExecutionResult result = executor.executeScript(script);
+            bool confirmDeletions = false;
+            if (body.has("confirm_deletions")) {
+                const auto type = body["confirm_deletions"].t();
+                if (type != crow::json::type::True && type != crow::json::type::False) {
+                    crow::json::wvalue response;
+                    response["success"] = false;
+                    response["output"] = "Error: 'confirm_deletions' debe ser booleano.";
+                    return crow::response(crow::status::BAD_REQUEST, response);
+                }
+                confirmDeletions = body["confirm_deletions"].b();
+            }
+            const commands::ExecutionResult result = executor.executeScript(
+                script, confirmDeletions
+            );
             crow::json::wvalue response;
             response["success"] = result.success;
             response["output"] = result.output;
+            response["requires_confirmation"] = result.requiresConfirmation;
             return crow::response(crow::status::OK, response);
         });
 

@@ -313,13 +313,49 @@ std::vector<std::pair<int, EBR>> DiskManager::readLogicalPartitions(
     return logicals;
 }
 
-DiskResult DiskManager::executeFdisk(const commands::Command& command) const {
+bool DiskManager::isPartitionDeletion(const commands::Command& command) const {
+    if (command.name != "fdisk") {
+        return false;
+    }
+    for (const auto& parameter : command.parameters) {
+        if (parameter.name == "size" || parameter.name == "add" || parameter.name == "delete") {
+            return parameter.name == "delete" && parameter.value
+                && (commands::lower(*parameter.value) == "fast"
+                    || commands::lower(*parameter.value) == "full");
+        }
+    }
+    return false;
+}
+
+DiskResult DiskManager::executeFdisk(
+    const commands::Command& command,
+    bool partitionMounted,
+    bool deletionConfirmed
+) const {
     if (command.name != "fdisk") {
         return partitionError("el comando recibido no es válido");
     }
 
-    const std::unordered_set<std::string> allowed{"size", "unit", "path", "type", "fit", "name"};
+    const std::unordered_set<std::string> allowed{
+        "size", "unit", "path", "type", "fit", "name", "add", "delete"
+    };
+    const commands::Parameter* operation = nullptr;
+    for (const auto& parameter : command.parameters) {
+        if (allowed.find(parameter.name) == allowed.end()) {
+            return partitionError("el parámetro -" + parameter.name + " no es reconocido");
+        }
+        if (!operation && (parameter.name == "size"
+            || parameter.name == "add" || parameter.name == "delete")) {
+            operation = &parameter;
+        }
+    }
+    if (!operation) {
+        return partitionError("se requiere -size, -add o -delete");
+    }
+
     std::optional<long long> size;
+    long long amount = 0;
+    bool full = false;
     std::string path;
     std::string name;
     char unit = 'K';
@@ -327,8 +363,12 @@ DiskResult DiskManager::executeFdisk(const commands::Command& command) const {
     char fit = 'W';
 
     for (const commands::Parameter& parameter : command.parameters) {
-        if (allowed.find(parameter.name) == allowed.end()) {
-            return partitionError("el parámetro -" + parameter.name + " no es reconocido");
+        if ((&parameter != operation && (parameter.name == "size"
+            || parameter.name == "add" || parameter.name == "delete"))
+            || (operation->name != "size"
+                && (parameter.name == "type" || parameter.name == "fit"))
+            || (operation->name == "delete" && parameter.name == "unit")) {
+            continue;
         }
         if (!parameter.value) {
             return partitionError("el parámetro -" + parameter.name + " requiere un valor");
@@ -340,6 +380,24 @@ DiskResult DiskManager::executeFdisk(const commands::Command& command) const {
             if (!size) {
                 return partitionError("el tamaño debe ser un número entero mayor que cero");
             }
+        } else if (parameter.name == "add") {
+            std::string_view text(*parameter.value);
+            if (!text.empty() && text.front() == '+') {
+                text.remove_prefix(1);
+                if (text.empty() || text.front() < '0' || text.front() > '9') {
+                    return partitionError("-add debe ser un entero distinto de cero");
+                }
+            }
+            const auto result = std::from_chars(text.data(), text.data() + text.size(), amount);
+            if (text.empty() || result.ec != std::errc{}
+                || result.ptr != text.data() + text.size() || amount == 0) {
+                return partitionError("-add debe ser un entero distinto de cero");
+            }
+        } else if (parameter.name == "delete") {
+            if (value != "fast" && value != "full") {
+                return partitionError("-delete debe ser fast o full");
+            }
+            full = value == "full";
         } else if (parameter.name == "path") {
             path = *parameter.value;
         } else if (parameter.name == "name") {
@@ -362,7 +420,7 @@ DiskResult DiskManager::executeFdisk(const commands::Command& command) const {
         }
     }
 
-    if (!size) {
+    if (operation->name == "size" && !size) {
         return partitionError("falta el parámetro obligatorio -size");
     }
     if (path.empty()) {
@@ -375,6 +433,15 @@ DiskResult DiskManager::executeFdisk(const commands::Command& command) const {
         return partitionError("el nombre no puede superar 15 caracteres");
     }
 
+    if (operation->name != "size" && partitionMounted) {
+        return partitionError("debe desmontar la partición antes de modificarla o eliminarla");
+    }
+    if (operation->name == "add") {
+        return resizePartition(amount, unit, path, name);
+    }
+    if (operation->name == "delete") {
+        return deletePartition(path, name, full, deletionConfirmed);
+    }
     return createPartition(*size, unit, type, fit, path, name);
 }
 
@@ -514,6 +581,9 @@ DiskResult DiskManager::createPartition(
         const int extendedEnd = extended.part_start + extended.part_s;
         if (cursor < extendedEnd) {
             gaps.push_back({cursor, extendedEnd - cursor});
+        }
+        if (sizeBytes > std::numeric_limits<int>::max() - static_cast<int>(sizeof(EBR))) {
+            return partitionError("el tamaño de la partición lógica excede la capacidad admitida");
         }
         const int required = static_cast<int>(sizeof(EBR)) + sizeBytes;
         const auto selected = selectGap(gaps, required, fit);

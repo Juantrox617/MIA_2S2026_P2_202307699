@@ -6,6 +6,7 @@ import './App.css'
 type CommandResponse = {
   success: boolean
   output: string
+  requires_confirmation?: boolean
 }
 
 function App() {
@@ -38,15 +39,30 @@ function App() {
 
     setIsExecuting(true)
     setOutput('Ejecutando comandos...')
+    const scriptSolicitado = commands
 
-    try {
-      const response = await fetch(`${urlBackend}/api/commands`, {
+    const enviarScript = async (confirmarEliminaciones: boolean) => {
+      const respuesta = await fetch(`${urlBackend}/api/commands`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ script: commands }),
+        body: JSON.stringify({
+          script: scriptSolicitado,
+          confirm_deletions: confirmarEliminaciones,
+        }),
       })
+      return (await respuesta.json()) as CommandResponse
+    }
 
-      const result = (await response.json()) as CommandResponse
+    try {
+      let result = await enviarScript(false)
+      if (result.requires_confirmation) {
+        setOutput(result.output)
+        if (!window.confirm(`${result.output}\n\n¿Deseas continuar?`)) {
+          setOutput('Ejecución cancelada: no se realizaron operaciones.')
+          return
+        }
+        result = await enviarScript(true)
+      }
       setOutput(result.output)
     } catch {
       setOutput(

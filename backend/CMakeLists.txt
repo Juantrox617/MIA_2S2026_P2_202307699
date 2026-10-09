@@ -52,6 +52,7 @@ add_library(
   extreamfs_disk
   include/disk/inicializador_disco.cpp
   src/disk/disk_manager.cpp
+  src/disk/administrador_particiones.cpp
 )
 
 target_include_directories(
@@ -194,5 +195,28 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(
     extreamfs_commands
     PRIVATE -Wall -Wextra -Wpedantic
+  )
+endif()
+
+include(CTest)
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_administracion_particiones.cpp")
+  add_executable(
+    prueba_administracion_particiones
+    tests/prueba_administracion_particiones.cpp
+  )
+  target_link_libraries(
+    prueba_administracion_particiones
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_administracion_particiones
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME administracion_particiones
+    COMMAND prueba_administracion_particiones
   )
 endif()

@@ -25,9 +25,11 @@ struct MountedPartition {
 class MountManager {
 public:
     MountResult executeMount(const commands::Command& command);
+    MountResult executeUnmount(const commands::Command& command);
     MountResult executeMounted(const commands::Command& command) const;
     std::optional<MountedPartition> findById(const std::string& id) const;
     bool isDiskMounted(const std::string& path) const;
+    bool isPartitionMounted(const std::string& path, const std::string& name) const;
 
 private:
     DiskManager diskManager_;

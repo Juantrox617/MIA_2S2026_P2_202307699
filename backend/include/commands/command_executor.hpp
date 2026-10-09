@@ -15,11 +15,12 @@ namespace commands {
 struct ExecutionResult {
     bool success{};
     std::string output;
+    bool requiresConfirmation{};
 };
 
 class CommandExecutor {
 public:
-    ExecutionResult executeScript(std::string_view script);
+    ExecutionResult executeScript(std::string_view script, bool confirmDeletions = false);
 
 private:
     DiskManager diskManager_;

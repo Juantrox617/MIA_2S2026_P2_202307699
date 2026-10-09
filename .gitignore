@@ -1,4 +1,6 @@
 backend/build*/
+**/tests/
+/docs/borrador_readme.md
 frontend/node_modules/
 frontend/dist/
 *.mia

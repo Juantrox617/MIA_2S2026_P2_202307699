@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <utility>
 
@@ -14,6 +15,16 @@ MountResult mountError(std::string message) {
 std::string fixedString(const char* value, std::size_t size) {
     const char* end = std::find(value, value + size, '\0');
     return std::string(value, end);
+}
+
+std::filesystem::path normalizedPath(const std::string& path) {
+    std::error_code error;
+    const auto normalized = std::filesystem::weakly_canonical(path, error);
+    return error ? std::filesystem::path(path).lexically_normal() : normalized;
+}
+
+bool sameDisk(const std::string& left, const std::string& right) {
+    return normalizedPath(left) == normalizedPath(right);
 }
 
 }
@@ -72,7 +83,7 @@ MountResult MountManager::executeMount(const commands::Command& command) {
         mountedPartitions_.begin(),
         mountedPartitions_.end(),
         [&path, &name](const MountedPartition& mounted) {
-            return mounted.path == path && mounted.name == name;
+            return sameDisk(mounted.path, path) && mounted.name == name;
         }
     );
     if (repeated != mountedPartitions_.end()) {
@@ -84,7 +95,7 @@ MountResult MountManager::executeMount(const commands::Command& command) {
         diskLetters_.begin(),
         diskLetters_.end(),
         [&path](const auto& entry) {
-            return entry.first == path;
+            return sameDisk(entry.first, path);
         }
     );
     const bool newDisk = diskEntry == diskLetters_.end();
@@ -97,13 +108,23 @@ MountResult MountManager::executeMount(const commands::Command& command) {
         letter = static_cast<char>('A' + diskLetters_.size());
     }
 
-    const int correlative = static_cast<int>(std::count_if(
-        mountedPartitions_.begin(),
-        mountedPartitions_.end(),
-        [&path](const MountedPartition& mounted) {
-            return mounted.path == path;
+    int correlative = 1;
+    while (correlative <= 4) {
+        const std::string candidate = "99" + std::to_string(correlative) + letter;
+        const bool occupied = std::any_of(
+            mountedPartitions_.begin(), mountedPartitions_.end(),
+            [&candidate](const MountedPartition& mounted) {
+                return mounted.id == candidate;
+            }
+        );
+        if (!occupied) {
+            break;
         }
-    )) + 1;
+        ++correlative;
+    }
+    if (correlative > 4) {
+        return mountError("no hay un correlativo disponible para el disco");
+    }
     const std::string id = "99" + std::to_string(correlative) + letter;
     if (!diskManager_.markPartitionMounted(path, partitionIndex, correlative, id)) {
         return mountError("no fue posible actualizar la partición en el disco");
@@ -121,6 +142,53 @@ MountResult MountManager::executeMount(const commands::Command& command) {
         partition.part_type
     });
     return {true, "MOUNT: partición " + name + " montada con id " + id};
+}
+
+MountResult MountManager::executeUnmount(const commands::Command& command) {
+    if (command.name != "unmount") {
+        return {false, "UNMOUNT: el comando recibido no es válido"};
+    }
+    std::string id;
+    for (const auto& parameter : command.parameters) {
+        if (parameter.name != "id") {
+            return {false, "UNMOUNT: el parámetro -" + parameter.name + " no es reconocido"};
+        }
+        if (!parameter.value) {
+            return {false, "UNMOUNT: -id requiere un valor"};
+        }
+        id = commands::lower(*parameter.value);
+    }
+    if (id.empty()) {
+        return {false, "UNMOUNT: falta el parámetro obligatorio -id"};
+    }
+    const auto found = std::find_if(
+        mountedPartitions_.begin(), mountedPartitions_.end(),
+        [&id](const MountedPartition& mounted) {
+            return commands::lower(mounted.id) == id;
+        }
+    );
+    if (found == mountedPartitions_.end()) {
+        return {false, "UNMOUNT: no existe una partición montada con el id indicado"};
+    }
+    const auto mbr = diskManager_.readMbr(found->path);
+    if (!mbr) {
+        return {false, "UNMOUNT: no fue posible leer el disco"};
+    }
+    int partitionIndex = -1;
+    for (int index = 0; index < 4; ++index) {
+        const auto& partition = mbr->mbr_partitions[index];
+        if (partition.part_s > 0
+            && fixedString(partition.part_name, sizeof(partition.part_name)) == found->name) {
+            partitionIndex = index;
+            break;
+        }
+    }
+    if (!diskManager_.markPartitionUnmounted(found->path, partitionIndex)) {
+        return {false, "UNMOUNT: no fue posible actualizar la partición"};
+    }
+    const std::string originalId = found->id;
+    mountedPartitions_.erase(found);
+    return {true, "UNMOUNT: partición " + originalId + " desmontada correctamente"};
 }
 
 MountResult MountManager::executeMounted(const commands::Command& command) const {
@@ -162,7 +230,16 @@ bool MountManager::isDiskMounted(const std::string& path) const {
         mountedPartitions_.begin(),
         mountedPartitions_.end(),
         [&path](const MountedPartition& mounted) {
-            return mounted.path == path;
+            return sameDisk(mounted.path, path);
+        }
+    );
+}
+
+bool MountManager::isPartitionMounted(const std::string& path, const std::string& name) const {
+    return std::any_of(
+        mountedPartitions_.begin(), mountedPartitions_.end(),
+        [&path, &name](const MountedPartition& mounted) {
+            return sameDisk(mounted.path, path) && mounted.name == name;
         }
     );
 }

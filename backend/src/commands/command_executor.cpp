@@ -6,9 +6,45 @@
 
 namespace commands {
 
-ExecutionResult CommandExecutor::executeScript(std::string_view script) {
+ExecutionResult CommandExecutor::executeScript(std::string_view script, bool confirmDeletions) {
     const std::lock_guard<std::mutex> lock(executionMutex_);
     const std::vector<ParsedLine> lines = parseScript(script);
+    if (!confirmDeletions) {
+        std::ostringstream pending;
+        for (const auto& line : lines) {
+            if (line.kind != ParsedLine::Kind::Command
+                || !diskManager_.isPartitionDeletion(line.command)) {
+                continue;
+            }
+            std::string name;
+            std::string path;
+            std::string mode;
+            for (const auto& parameter : line.command.parameters) {
+                if (!parameter.value) {
+                    continue;
+                }
+                if (parameter.name == "name") {
+                    name = *parameter.value;
+                } else if (parameter.name == "path") {
+                    path = *parameter.value;
+                } else if (parameter.name == "delete") {
+                    mode = commands::lower(*parameter.value);
+                }
+            }
+            if (!name.empty() && !path.empty()) {
+                pending << "\nPartición: " << name << " | Disco: " << path
+                        << " | Modo: " << mode;
+            }
+        }
+        if (!pending.str().empty()) {
+            return {
+                false,
+                "Confirme las eliminaciones de particiones antes de ejecutar el script:"
+                    + pending.str(),
+                true
+            };
+        }
+    }
     std::ostringstream output;
     bool success = true;
 
@@ -27,13 +63,45 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script) {
                 output << result.message;
                 success = result.success && success;
             } else if (line.command.name == "fdisk") {
-                const DiskResult result = diskManager_.executeFdisk(line.command);
+                std::string path;
+                std::string name;
+                for (const auto& parameter : line.command.parameters) {
+                    if (parameter.value && parameter.name == "path") {
+                        path = *parameter.value;
+                    } else if (parameter.value && parameter.name == "name") {
+                        name = *parameter.value;
+                    }
+                }
+                const DiskResult result = diskManager_.executeFdisk(
+                    line.command,
+                    mountManager_.isPartitionMounted(path, name),
+                    confirmDeletions
+                );
                 output << result.message;
                 success = result.success && success;
             } else if (line.command.name == "mount") {
                 const MountResult result = mountManager_.executeMount(line.command);
                 output << result.message;
                 success = result.success && success;
+            } else if (line.command.name == "unmount") {
+                const auto session = userManager_.activeSession();
+                std::string id;
+                for (const auto& parameter : line.command.parameters) {
+                    if (parameter.name == "id" && parameter.value) {
+                        id = commands::lower(*parameter.value);
+                    }
+                }
+                const MountResult result = mountManager_.executeUnmount(line.command);
+                output << result.message;
+                success = result.success && success;
+                if (result.success && session && commands::lower(session->mountId) == id) {
+                    Command logout;
+                    logout.name = "logout";
+                    const auto ended = userManager_.execute(
+                        logout, mountManager_, filesystemManager_
+                    );
+                    output << '\n' << ended.message;
+                }
             } else if (line.command.name == "mounted") {
                 const MountResult result = mountManager_.executeMounted(line.command);
                 output << result.message;
