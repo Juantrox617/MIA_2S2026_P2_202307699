@@ -22,3 +22,25 @@ Para publicar en S3, copiar `frontend/.env.production.example` a `frontend/.env.
 Vite incorpora esta dirección al compilar. Si cambia la IP pública de EC2, actualizar la variable, compilar nuevamente y volver a subir el contenido de `frontend/dist` a S3.
 
 Los archivos `.env.production`, las llaves y los resultados de compilación están excluidos de Git.
+
+## Despliegue en EC2
+
+La configuración del servicio está en `deploy/servicio_proyecto2.service`. El origen autorizado corresponde al sitio web de S3 del proyecto.
+
+Después de subir los cambios a GitHub, ejecutar dentro de la instancia:
+
+```bash
+cd /home/ubuntu/MIA_2S2026_P2_202307699
+git pull --ff-only
+cmake -S backend -B backend/build -DCMAKE_BUILD_TYPE=Release
+cmake --build backend/build --parallel 1
+sudo install -m 644 deploy/servicio_proyecto2.service /etc/systemd/system/servicio_proyecto2.service
+sudo systemctl daemon-reload
+sudo systemctl enable servicio_proyecto2
+sudo systemctl restart servicio_proyecto2
+sudo systemctl status servicio_proyecto2 --no-pager
+```
+
+Para comprobar la conexión desde el navegador, abrir el endpoint HTTP de S3 y ejecutar `mounted` en la terminal de la página. La respuesta debe listar los montajes actuales o indicar que no hay particiones montadas.
+
+Los discos `.mia` permanecen en el almacenamiento de la instancia. Las sesiones y los montajes están en memoria y se deben realizar nuevamente al reiniciar el backend.
