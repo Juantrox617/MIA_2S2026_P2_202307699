@@ -54,6 +54,16 @@ public:
         const MountManager& mountManager,
         const SessionInfo& session
     ) const;
+    FilesystemResult executeRemove(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
+    FilesystemResult executeRename(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
 
 private:
     FilesystemResult formatearParticion(

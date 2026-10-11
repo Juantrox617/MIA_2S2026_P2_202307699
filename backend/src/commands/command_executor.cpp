@@ -24,38 +24,42 @@ FilesystemResult CommandExecutor::ejecutarConJournal(
         return {false, espacio.message};
     }
 
-    auto resultado = accion();
-    if (!resultado.success) {
-        return resultado;
-    }
-
     std::string ruta = "/users.txt";
     std::string contenido;
-    if (comando.name == "mkfile" || comando.name == "mkdir") {
-        for (const auto& parametro : comando.parameters) {
-            if (parametro.name == "path" && parametro.value) {
-                ruta = *parametro.value;
-            }
+    for (const auto& parametro : comando.parameters) {
+        if (parametro.name == "path" && parametro.value) {
+            ruta = *parametro.value;
         }
-        if (comando.name == "mkfile") {
-            const auto archivo = filesystemManager_.readFile(*particion, ruta);
-            if (!archivo.success) {
-                resultado.message += "\nJOURNALING: la operación se ejecutó, pero no se pudo leer"
-                    " el contenido para registrarla";
-                resultado.success = false;
-                return resultado;
-            }
+    }
+    if (comando.name == "remove") {
+        const auto archivo = filesystemManager_.readFile(*particion, ruta);
+        if (archivo.success) {
             contenido = archivo.content;
         }
-    } else {
+    } else if (comando.name != "mkfile" && comando.name != "mkdir") {
         for (const auto& parametro : comando.parameters) {
-            if (parametro.value && parametro.name != "pass") {
+            if (parametro.value && parametro.name != "pass" && parametro.name != "path") {
                 if (!contenido.empty()) {
                     contenido += ' ';
                 }
                 contenido += "-" + parametro.name + "=" + *parametro.value;
             }
         }
+    }
+
+    auto resultado = accion();
+    if (!resultado.success) {
+        return resultado;
+    }
+    if (comando.name == "mkfile") {
+        const auto archivo = filesystemManager_.readFile(*particion, ruta);
+        if (!archivo.success) {
+            resultado.message += "\nJOURNALING: la operación se ejecutó, pero no se pudo leer"
+                " el contenido para registrarla";
+            resultado.success = false;
+            return resultado;
+        }
+        contenido = archivo.content;
     }
 
     const auto registro = administradorJournal_.registrar(
@@ -220,6 +224,21 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                             );
                         }
                     );
+                    output << result.message;
+                    success = result.success && success;
+                }
+            } else if (line.command.name == "remove" || line.command.name == "rename") {
+                if (!userManager_.activeSession()) {
+                    output << (line.command.name == "remove" ? "REMOVE" : "RENAME")
+                        << ": debe iniciar sesión antes de ejecutar este comando";
+                    success = false;
+                } else {
+                    const SessionInfo sesion = *userManager_.activeSession();
+                    const auto result = ejecutarConJournal(line.command, sesion, [&] {
+                        return line.command.name == "remove"
+                            ? filesystemManager_.executeRemove(line.command, mountManager_, sesion)
+                            : filesystemManager_.executeRename(line.command, mountManager_, sesion);
+                    });
                     output << result.message;
                     success = result.success && success;
                 }

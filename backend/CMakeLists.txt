@@ -201,6 +201,27 @@ endif()
 
 include(CTest)
 
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_eliminacion_renombrado.cpp")
+  add_executable(
+    prueba_eliminacion_renombrado
+    tests/prueba_eliminacion_renombrado.cpp
+  )
+  target_link_libraries(
+    prueba_eliminacion_renombrado
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_eliminacion_renombrado
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME eliminacion_renombrado
+    COMMAND prueba_eliminacion_renombrado
+  )
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_journal.cpp")
   add_executable(
     prueba_journal

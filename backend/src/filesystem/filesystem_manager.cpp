@@ -656,6 +656,414 @@ bool validPathComponent(const std::string& component) {
         && component.size() <= sizeof(Content::b_name);
 }
 
+struct EntradaEncontrada {
+    int padreIndex{};
+    Inode padre{};
+    int objetoIndex{};
+    Inode objeto{};
+    int bloqueIndex{};
+    int posicion{};
+};
+
+struct EntradaCarpeta {
+    int bloqueIndex{};
+    int posicion{};
+    Content contenido{};
+};
+
+bool leerInodoAsignado(
+    std::fstream& disco,
+    const MutableFilesystem& estado,
+    int indice,
+    Inode& inodo
+) {
+    return indice >= 0 && indice < estado.superblock.s_inodes_count
+        && estado.inodeBitmap[static_cast<std::size_t>(indice)] == '1'
+        && readInode(disco, estado.superblock, indice, inodo)
+        && (inodo.i_type == '0' || inodo.i_type == '1') && inodo.i_s >= 0;
+}
+
+bool reunirBloques(
+    std::fstream& disco,
+    const MutableFilesystem& estado,
+    const Inode& inodo,
+    std::set<int>& bloques,
+    std::vector<int>& datos
+) {
+    const auto recorrer = [&](auto&& self, int indice, int niveles) -> bool {
+        if (indice == -1) {
+            return true;
+        }
+        if (!validBlockIndex(estado.superblock, indice)
+            || estado.blockBitmap[static_cast<std::size_t>(indice)] != '1'
+            || !bloques.insert(indice).second) {
+            return false;
+        }
+        if (niveles == 0) {
+            datos.push_back(indice);
+            return true;
+        }
+        const auto apuntadores = readPointerBlock(disco, estado.superblock, indice);
+        if (!apuntadores) {
+            return false;
+        }
+        for (int hijo : apuntadores->b_pointers) {
+            if (!self(self, hijo, niveles - 1)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (int indice = 0; indice < 15; ++indice) {
+        if (!recorrer(recorrer, inodo.i_block[indice], indice < 12 ? 0 : indice - 11)) {
+            return false;
+        }
+    }
+    if (inodo.i_type == '1') {
+        const auto requeridos = (static_cast<std::size_t>(inodo.i_s) + sizeof(FileBlock) - 1)
+            / sizeof(FileBlock);
+        return requeridos == datos.size();
+    }
+    return !datos.empty();
+}
+
+bool leerEntradasCarpeta(
+    std::fstream& disco,
+    const MutableFilesystem& estado,
+    const std::vector<int>& datos,
+    std::vector<EntradaCarpeta>& entradas
+) {
+    std::set<std::string> nombres;
+    for (int indice : datos) {
+        FolderBlock carpeta{};
+        if (!readObject(disco, blockPosition(estado.superblock, indice), carpeta)) {
+            return false;
+        }
+        for (int posicion = 0; posicion < 4; ++posicion) {
+            const auto& entrada = carpeta.b_content[posicion];
+            if (entrada.b_inodo == -1) {
+                continue;
+            }
+            const std::string nombre = fixedString(entrada.b_name, sizeof(entrada.b_name));
+            if (entrada.b_inodo < 0 || entrada.b_inodo >= estado.superblock.s_inodes_count
+                || estado.inodeBitmap[static_cast<std::size_t>(entrada.b_inodo)] != '1'
+                || nombre.empty() || nombre.find('/') != std::string::npos
+                || !nombres.insert(nombre).second) {
+                return false;
+            }
+            entradas.push_back({indice, posicion, entrada});
+        }
+    }
+    return true;
+}
+
+bool rutaEntradaValida(const std::string& ruta) {
+    if (ruta.empty() || ruta.front() != '/' || ruta.find('\0') != std::string::npos) {
+        return false;
+    }
+    const auto componentes = splitPath(ruta);
+    return !componentes.empty() && std::all_of(
+        componentes.begin(), componentes.end(), validPathComponent
+    );
+}
+
+bool localizarEntrada(
+    std::fstream& disco,
+    const MutableFilesystem& estado,
+    const std::string& ruta,
+    EntradaEncontrada& encontrada,
+    std::string& error
+) {
+    const auto componentes = splitPath(ruta);
+    int actualIndex = 0;
+    for (std::size_t nivel = 0; nivel < componentes.size(); ++nivel) {
+        Inode actual{};
+        std::set<int> bloques;
+        std::vector<int> datos;
+        std::vector<EntradaCarpeta> entradas;
+        if (!leerInodoAsignado(disco, estado, actualIndex, actual) || actual.i_type != '0'
+            || !reunirBloques(disco, estado, actual, bloques, datos)
+            || !leerEntradasCarpeta(disco, estado, datos, entradas)) {
+            error = "la ruta contiene una carpeta inválida";
+            return false;
+        }
+        const auto entrada = std::find_if(entradas.begin(), entradas.end(), [&](const auto& valor) {
+            return fixedString(valor.contenido.b_name, sizeof(valor.contenido.b_name)) == componentes[nivel];
+        });
+        if (entrada == entradas.end()) {
+            error = "la ruta indicada no existe";
+            return false;
+        }
+        Inode objeto{};
+        if (entrada->contenido.b_inodo == 0
+            || !leerInodoAsignado(disco, estado, entrada->contenido.b_inodo, objeto)) {
+            error = "la ruta contiene un inodo inválido o una referencia a la raíz";
+            return false;
+        }
+        if (nivel + 1 == componentes.size()) {
+            if (ruta.back() == '/' && objeto.i_type != '0') {
+                error = "la ruta termina en / pero no corresponde a una carpeta";
+                return false;
+            }
+            encontrada = {actualIndex, actual, entrada->contenido.b_inodo, objeto,
+                entrada->bloqueIndex, entrada->posicion};
+            return true;
+        }
+        actualIndex = entrada->contenido.b_inodo;
+    }
+    error = "no se permite modificar la raíz";
+    return false;
+}
+
+bool prepararEliminacion(
+    std::fstream& disco,
+    const MutableFilesystem& estado,
+    const EntradaEncontrada& encontrada,
+    const SessionInfo& sesion,
+    std::set<int>& inodos,
+    std::set<int>& bloques,
+    std::string& error
+) {
+    std::vector<int> pendientes{encontrada.objetoIndex};
+    while (!pendientes.empty()) {
+        const int indice = pendientes.back();
+        pendientes.pop_back();
+        Inode inodo{};
+        std::set<int> propios;
+        std::vector<int> datos;
+        if (indice == 0 || !inodos.insert(indice).second
+            || !leerInodoAsignado(disco, estado, indice, inodo)
+            || !reunirBloques(disco, estado, inodo, propios, datos)) {
+            error = "se encontraron inodos, apuntadores o referencias inválidas";
+            return false;
+        }
+        if (!canWrite(inodo, sesion)) {
+            error = "no tiene permiso de escritura sobre todos los elementos; no se eliminó nada";
+            return false;
+        }
+        for (int bloque : propios) {
+            if (!bloques.insert(bloque).second) {
+                error = "se encontraron bloques compartidos entre elementos";
+                return false;
+            }
+        }
+        if (inodo.i_type == '0') {
+            std::vector<EntradaCarpeta> entradas;
+            if (!leerEntradasCarpeta(disco, estado, datos, entradas)) {
+                error = "se encontró una carpeta inválida";
+                return false;
+            }
+            for (const auto& entrada : entradas) {
+                const auto nombre = fixedString(entrada.contenido.b_name, sizeof(entrada.contenido.b_name));
+                if (nombre != "." && nombre != "..") {
+                    pendientes.push_back(entrada.contenido.b_inodo);
+                }
+            }
+        }
+    }
+
+    for (int indice = 0; indice < estado.superblock.s_inodes_count; ++indice) {
+        if (estado.inodeBitmap[static_cast<std::size_t>(indice)] != '1' || inodos.count(indice)) {
+            continue;
+        }
+        Inode inodo{};
+        std::set<int> propios;
+        std::vector<int> datos;
+        if (!leerInodoAsignado(disco, estado, indice, inodo)
+            || !reunirBloques(disco, estado, inodo, propios, datos)) {
+            error = "se encontró una estructura inválida fuera del árbol indicado";
+            return false;
+        }
+        for (int bloque : propios) {
+            if (bloques.count(bloque)) {
+                error = "un bloque del árbol está referenciado desde otro elemento";
+                return false;
+            }
+        }
+        if (inodo.i_type != '0') {
+            continue;
+        }
+        std::vector<EntradaCarpeta> entradas;
+        if (!leerEntradasCarpeta(disco, estado, datos, entradas)) {
+            error = "se encontró una carpeta inválida fuera del árbol indicado";
+            return false;
+        }
+        for (const auto& entrada : entradas) {
+            const bool origen = indice == encontrada.padreIndex
+                && entrada.bloqueIndex == encontrada.bloqueIndex
+                && entrada.posicion == encontrada.posicion;
+            if (inodos.count(entrada.contenido.b_inodo) && !origen) {
+                error = "un elemento del árbol tiene referencias externas";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+}
+
+FilesystemResult FilesystemManager::executeRemove(
+    const commands::Command& command,
+    const MountManager& mountManager,
+    const SessionInfo& session
+) const {
+    const auto error = [](const std::string& mensaje) {
+        return FilesystemResult{false, "REMOVE: " + mensaje};
+    };
+    if (command.name != "remove") {
+        return error("el comando recibido no es válido");
+    }
+    std::string ruta;
+    for (const auto& parametro : command.parameters) {
+        if (parametro.name != "path") {
+            return error("el parámetro -" + parametro.name + " no es reconocido");
+        }
+        if (!parametro.value) {
+            return error("el parámetro -path requiere un valor");
+        }
+        ruta = *parametro.value;
+    }
+    if (!rutaEntradaValida(ruta)) {
+        return error("-path debe ser una ruta absoluta distinta de la raíz, sin . ni .."
+            " y con nombres de hasta 12 bytes");
+    }
+    const auto montada = mountManager.findById(session.mountId);
+    if (!montada) {
+        return error("la partición de la sesión ya no está montada");
+    }
+    const auto superbloque = readSuperblock(*montada);
+    if (!superbloque) {
+        return error("la partición no contiene EXT2 o EXT3 válido");
+    }
+    std::fstream disco(montada->path, std::ios::binary | std::ios::in | std::ios::out);
+    MutableFilesystem estado;
+    if (!disco || !loadMutableFilesystem(disco, *superbloque, estado)) {
+        return error("no fue posible leer el disco o sus bitmaps");
+    }
+    EntradaEncontrada encontrada;
+    std::string mensaje;
+    if (!localizarEntrada(disco, estado, ruta, encontrada, mensaje)) {
+        return error(mensaje);
+    }
+    std::set<int> inodos;
+    std::set<int> bloques;
+    if (!prepararEliminacion(disco, estado, encontrada, session, inodos, bloques, mensaje)) {
+        return error(mensaje);
+    }
+    FolderBlock carpetaPadre{};
+    if (!readObject(disco, blockPosition(*superbloque, encontrada.bloqueIndex), carpetaPadre)) {
+        return error("no fue posible leer la entrada de la carpeta padre");
+    }
+    carpetaPadre.b_content[encontrada.posicion] = Content{};
+    carpetaPadre.b_content[encontrada.posicion].b_inodo = -1;
+    encontrada.padre.i_mtime = std::time(nullptr);
+    const Inode inodoVacio = emptyInode();
+    const FileBlock bloqueVacio{};
+    for (int indice : inodos) {
+        if (!writeInode(disco, *superbloque, indice, inodoVacio)) {
+            return error("no fue posible limpiar los inodos del árbol");
+        }
+        estado.inodeBitmap[static_cast<std::size_t>(indice)] = '0';
+    }
+    for (int indice : bloques) {
+        if (!writeObject(disco, blockPosition(*superbloque, indice), bloqueVacio)) {
+            return error("no fue posible limpiar los bloques del árbol");
+        }
+        estado.blockBitmap[static_cast<std::size_t>(indice)] = '0';
+    }
+    if (!writeObject(disco, blockPosition(*superbloque, encontrada.bloqueIndex), carpetaPadre)
+        || !writeInode(disco, *superbloque, encontrada.padreIndex, encontrada.padre)
+        || !saveMutableFilesystem(disco, *montada, estado)) {
+        return error("no fue posible finalizar la eliminación y actualizar sus metadatos");
+    }
+    return {true, "REMOVE: " + ruta + " y su contenido eliminados correctamente"};
+}
+
+FilesystemResult FilesystemManager::executeRename(
+    const commands::Command& command,
+    const MountManager& mountManager,
+    const SessionInfo& session
+) const {
+    const auto error = [](const std::string& mensaje) {
+        return FilesystemResult{false, "RENAME: " + mensaje};
+    };
+    if (command.name != "rename") {
+        return error("el comando recibido no es válido");
+    }
+    std::string ruta;
+    std::string nombre;
+    for (const auto& parametro : command.parameters) {
+        if (parametro.name != "path" && parametro.name != "name") {
+            return error("el parámetro -" + parametro.name + " no es reconocido");
+        }
+        if (!parametro.value) {
+            return error("el parámetro -" + parametro.name + " requiere un valor");
+        }
+        if (parametro.name == "path") {
+            ruta = *parametro.value;
+        } else {
+            nombre = *parametro.value;
+        }
+    }
+    if (!rutaEntradaValida(ruta)) {
+        return error("-path debe ser una ruta absoluta distinta de la raíz, sin . ni .."
+            " y con nombres de hasta 12 bytes");
+    }
+    if (!validPathComponent(nombre) || nombre.find('/') != std::string::npos
+        || nombre.find('\0') != std::string::npos) {
+        return error("-name debe ser un nombre de entre 1 y 12 bytes, sin / y distinto de . y ..");
+    }
+    const auto montada = mountManager.findById(session.mountId);
+    if (!montada) {
+        return error("la partición de la sesión ya no está montada");
+    }
+    const auto superbloque = readSuperblock(*montada);
+    if (!superbloque) {
+        return error("la partición no contiene EXT2 o EXT3 válido");
+    }
+    std::fstream disco(montada->path, std::ios::binary | std::ios::in | std::ios::out);
+    MutableFilesystem estado;
+    if (!disco || !loadMutableFilesystem(disco, *superbloque, estado)) {
+        return error("no fue posible leer el disco o sus bitmaps");
+    }
+    EntradaEncontrada encontrada;
+    std::string mensaje;
+    if (!localizarEntrada(disco, estado, ruta, encontrada, mensaje)) {
+        return error(mensaje);
+    }
+    if (!canWrite(encontrada.objeto, session)) {
+        return error("no tiene permiso de escritura sobre el archivo o carpeta");
+    }
+    std::set<int> bloques;
+    std::vector<int> datos;
+    std::vector<EntradaCarpeta> entradas;
+    if (!reunirBloques(disco, estado, encontrada.padre, bloques, datos)
+        || !leerEntradasCarpeta(disco, estado, datos, entradas)) {
+        return error("la carpeta padre es inválida");
+    }
+    if (std::any_of(entradas.begin(), entradas.end(), [&](const auto& entrada) {
+        return fixedString(entrada.contenido.b_name, sizeof(entrada.contenido.b_name)) == nombre;
+    })) {
+        return error("el nombre de destino ya existe en la carpeta padre");
+    }
+    FolderBlock carpeta{};
+    if (!readObject(disco, blockPosition(*superbloque, encontrada.bloqueIndex), carpeta)) {
+        return error("no fue posible leer la entrada de la carpeta padre");
+    }
+    setName(carpeta.b_content[encontrada.posicion].b_name, sizeof(Content::b_name), nombre);
+    encontrada.padre.i_mtime = std::time(nullptr);
+    encontrada.objeto.i_mtime = encontrada.padre.i_mtime;
+    if (!writeObject(disco, blockPosition(*superbloque, encontrada.bloqueIndex), carpeta)
+        || !writeInode(disco, *superbloque, encontrada.padreIndex, encontrada.padre)
+        || !writeInode(disco, *superbloque, encontrada.objetoIndex, encontrada.objeto)) {
+        return error("no fue posible actualizar el nombre y sus metadatos");
+    }
+    disco.flush();
+    if (!disco.good()) {
+        return error("no fue posible finalizar el cambio de nombre");
+    }
+    return {true, "RENAME: " + ruta + " renombrado correctamente como " + nombre};
 }
 
 FilesystemResult FilesystemManager::executeMkfs(
