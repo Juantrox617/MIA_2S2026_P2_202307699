@@ -64,6 +64,16 @@ public:
         const MountManager& mountManager,
         const SessionInfo& session
     ) const;
+    FilesystemResult executeCopy(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
+    FilesystemResult executeMove(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
 
 private:
     FilesystemResult formatearParticion(

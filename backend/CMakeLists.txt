@@ -201,6 +201,27 @@ endif()
 
 include(CTest)
 
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_copia_movimiento.cpp")
+  add_executable(
+    prueba_copia_movimiento
+    tests/prueba_copia_movimiento.cpp
+  )
+  target_link_libraries(
+    prueba_copia_movimiento
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_copia_movimiento
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME copia_movimiento
+    COMMAND prueba_copia_movimiento
+  )
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_eliminacion_renombrado.cpp")
   add_executable(
     prueba_eliminacion_renombrado

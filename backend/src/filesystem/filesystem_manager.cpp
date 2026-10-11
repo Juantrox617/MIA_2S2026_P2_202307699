@@ -72,12 +72,66 @@ void setName(char* destination, std::size_t size, const std::string& value) {
     std::memcpy(destination, value.data(), std::min(size, value.size()));
 }
 
+class TransaccionDisco {
+public:
+    explicit TransaccionDisco(std::fstream& archivo) : disco(archivo), anterior(actual) {
+        actual = this;
+    }
+    ~TransaccionDisco() {
+        actual = anterior;
+        if (!confirmada) {
+            for (auto cambio = cambios.rbegin(); cambio != cambios.rend(); ++cambio) {
+                disco.clear();
+                disco.seekp(cambio->posicion);
+                disco.write(cambio->datos.data(), static_cast<std::streamsize>(cambio->datos.size()));
+            }
+            disco.flush();
+        }
+    }
+    TransaccionDisco(const TransaccionDisco&) = delete;
+    TransaccionDisco& operator=(const TransaccionDisco&) = delete;
+
+    bool respaldar(std::fstream& archivo, std::streamoff posicion, std::size_t cantidad) {
+        if (&archivo != &disco) {
+            return true;
+        }
+        std::string datos(cantidad, '\0');
+        disco.clear();
+        disco.seekg(posicion);
+        if (!disco.read(datos.data(), static_cast<std::streamsize>(cantidad))) {
+            return false;
+        }
+        cambios.push_back({posicion, std::move(datos)});
+        return true;
+    }
+    bool confirmar() {
+        disco.flush();
+        confirmada = disco.good();
+        return confirmada;
+    }
+    inline static thread_local TransaccionDisco* actual{};
+
+private:
+    struct Cambio {
+        std::streamoff posicion;
+        std::string datos;
+    };
+    std::fstream& disco;
+    TransaccionDisco* anterior;
+    std::vector<Cambio> cambios;
+    bool confirmada{};
+};
+
 bool writeBytes(
     std::fstream& disk,
     std::streamoff position,
     const void* data,
     std::size_t size
 ) {
+    if (TransaccionDisco::actual
+        && !TransaccionDisco::actual->respaldar(disk, position, size)) {
+        return false;
+    }
     disk.clear();
     disk.seekp(position);
     disk.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
@@ -520,8 +574,8 @@ bool addDirectoryEntry(
             if (entry.b_inodo < 0) {
                 setName(entry.b_name, sizeof(entry.b_name), name);
                 entry.b_inodo = childIndex;
-                parent.i_s = assignedBlocks * static_cast<int>(sizeof(FolderBlock))
-                    + static_cast<int>(sizeof(FolderBlock));
+                parent.i_s = std::max(parent.i_s,
+                    (assignedBlocks + 1) * static_cast<int>(sizeof(FolderBlock)));
                 parent.i_mtime = std::time(nullptr);
                 return writeObject(
                     disk,
@@ -815,6 +869,128 @@ bool localizarEntrada(
     return false;
 }
 
+struct ContextoTraslado {
+    MountedPartition particion;
+    MutableFilesystem estado;
+    std::fstream disco;
+    EntradaEncontrada origen;
+    int destinoIndex{};
+    Inode destino{};
+    std::string ruta;
+    std::string rutaDestino;
+    std::string nombre;
+};
+
+bool prepararTraslado(
+    const FilesystemManager& gestor,
+    const commands::Command& comando,
+    const MountManager& montajes,
+    const SessionInfo& sesion,
+    ContextoTraslado& contexto,
+    std::string& error
+) {
+    for (const auto& parametro : comando.parameters) {
+        if (parametro.name != "path" && parametro.name != "destino") {
+            error = "el parámetro -" + parametro.name + " no es reconocido";
+            return false;
+        }
+        if (!parametro.value) {
+            error = "el parámetro -" + parametro.name + " requiere un valor";
+            return false;
+        }
+        (parametro.name == "path" ? contexto.ruta : contexto.rutaDestino) = *parametro.value;
+    }
+    if (!rutaEntradaValida(contexto.ruta)) {
+        error = "-path debe ser una ruta absoluta distinta de la raíz, sin . ni ..";
+        return false;
+    }
+    const auto componentesDestino = splitPath(contexto.rutaDestino);
+    if (contexto.rutaDestino.empty() || contexto.rutaDestino.front() != '/'
+        || contexto.rutaDestino.find('\0') != std::string::npos
+        || !std::all_of(componentesDestino.begin(), componentesDestino.end(), validPathComponent)) {
+        error = "-destino debe ser una ruta absoluta de una carpeta, sin . ni ..";
+        return false;
+    }
+    const auto montada = montajes.findById(sesion.mountId);
+    const auto superbloque = montada ? gestor.readSuperblock(*montada) : std::nullopt;
+    if (!montada || !superbloque) {
+        error = "la partición de la sesión no está montada o no contiene EXT2 o EXT3 válido";
+        return false;
+    }
+    contexto.particion = *montada;
+    contexto.disco.open(montada->path, std::ios::binary | std::ios::in | std::ios::out);
+    if (!contexto.disco || !loadMutableFilesystem(contexto.disco, *superbloque, contexto.estado)
+        || !localizarEntrada(contexto.disco, contexto.estado, contexto.ruta, contexto.origen, error)) {
+        if (error.empty()) {
+            error = "no fue posible leer el disco o sus bitmaps";
+        }
+        return false;
+    }
+    contexto.nombre = splitPath(contexto.ruta).back();
+    if (componentesDestino.empty()) {
+        if (!leerInodoAsignado(contexto.disco, contexto.estado, 0, contexto.destino)) {
+            error = "la carpeta raíz es inválida";
+            return false;
+        }
+    } else {
+        EntradaEncontrada destino;
+        if (!localizarEntrada(contexto.disco, contexto.estado, contexto.rutaDestino, destino, error)) {
+            return false;
+        }
+        contexto.destinoIndex = destino.objetoIndex;
+        contexto.destino = destino.objeto;
+    }
+    if (contexto.destino.i_type != '0' || !canWrite(contexto.destino, sesion)) {
+        error = "el destino no es una carpeta o no tiene permiso de escritura sobre ella";
+        return false;
+    }
+    std::set<int> bloques;
+    std::vector<int> datos;
+    std::vector<EntradaCarpeta> entradas;
+    if (!reunirBloques(contexto.disco, contexto.estado, contexto.destino, bloques, datos)
+        || !leerEntradasCarpeta(contexto.disco, contexto.estado, datos, entradas)) {
+        error = "la carpeta de destino es inválida";
+        return false;
+    }
+    if (std::any_of(entradas.begin(), entradas.end(), [&](const auto& entrada) {
+        return fixedString(entrada.contenido.b_name, sizeof(entrada.contenido.b_name)) == contexto.nombre;
+    })) {
+        error = "el destino ya contiene un elemento con el mismo nombre";
+        return false;
+    }
+    if (contexto.origen.objeto.i_type == '0') {
+        int actual = contexto.destinoIndex;
+        std::set<int> visitados;
+        while (actual != 0) {
+            if (actual == contexto.origen.objetoIndex) {
+                error = "no se puede copiar o mover una carpeta dentro de sí misma";
+                return false;
+            }
+            Inode carpeta{};
+            bloques.clear();
+            datos.clear();
+            entradas.clear();
+            if (!visitados.insert(actual).second
+                || !leerInodoAsignado(contexto.disco, contexto.estado, actual, carpeta)
+                || carpeta.i_type != '0'
+                || !reunirBloques(contexto.disco, contexto.estado, carpeta, bloques, datos)
+                || !leerEntradasCarpeta(contexto.disco, contexto.estado, datos, entradas)) {
+                error = "la jerarquía del destino es inválida";
+                return false;
+            }
+            const auto padre = std::find_if(entradas.begin(), entradas.end(), [](const auto& entrada) {
+                return fixedString(entrada.contenido.b_name, sizeof(entrada.contenido.b_name)) == "..";
+            });
+            if (padre == entradas.end()) {
+                error = "la carpeta de destino no tiene referencia a su padre";
+                return false;
+            }
+            actual = padre->contenido.b_inodo;
+        }
+    }
+    return true;
+}
+
 bool prepararEliminacion(
     std::fstream& disco,
     const MutableFilesystem& estado,
@@ -901,6 +1077,204 @@ bool prepararEliminacion(
     return true;
 }
 
+}
+
+FilesystemResult FilesystemManager::executeCopy(
+    const commands::Command& command,
+    const MountManager& mountManager,
+    const SessionInfo& session
+) const {
+    const auto error = [](const std::string& mensaje) {
+        return FilesystemResult{false, "COPY: " + mensaje};
+    };
+    if (command.name != "copy") {
+        return error("el comando recibido no es válido");
+    }
+    ContextoTraslado contexto;
+    std::string mensaje;
+    if (!prepararTraslado(*this, command, mountManager, session, contexto, mensaje)) {
+        return error(mensaje);
+    }
+    if (!canRead(contexto.origen.objeto, session)) {
+        return error("no tiene permiso de lectura sobre el origen");
+    }
+    struct NodoCopia {
+        int indice;
+        int padre;
+        std::string nombre;
+        std::string ruta;
+        Inode inodo{};
+    };
+    std::string raiz = contexto.ruta;
+    while (raiz.back() == '/') {
+        raiz.pop_back();
+    }
+    std::vector<NodoCopia> pendientes{{contexto.origen.objetoIndex, -1, contexto.nombre, raiz, {}}};
+    std::vector<NodoCopia> plan;
+    std::set<int> visitados;
+    int omitidos = 0;
+    while (!pendientes.empty()) {
+        auto nodo = std::move(pendientes.back());
+        pendientes.pop_back();
+        if (!visitados.insert(nodo.indice).second
+            || !leerInodoAsignado(contexto.disco, contexto.estado, nodo.indice, nodo.inodo)) {
+            return error("el origen contiene referencias repetidas o inodos inválidos");
+        }
+        if (!canRead(nodo.inodo, session)) {
+            ++omitidos;
+            continue;
+        }
+        if (nodo.indice == contexto.destinoIndex) {
+            return error("el destino forma parte del árbol de origen");
+        }
+        std::set<int> bloques;
+        std::vector<int> datos;
+        if (!reunirBloques(contexto.disco, contexto.estado, nodo.inodo, bloques, datos)) {
+            return error("el origen contiene apuntadores inválidos");
+        }
+        const int padrePlan = static_cast<int>(plan.size());
+        plan.push_back(nodo);
+        if (nodo.inodo.i_type == '0') {
+            std::vector<EntradaCarpeta> entradas;
+            if (!leerEntradasCarpeta(contexto.disco, contexto.estado, datos, entradas)) {
+                return error("el origen contiene una carpeta inválida");
+            }
+            for (auto entrada = entradas.rbegin(); entrada != entradas.rend(); ++entrada) {
+                const auto nombre = fixedString(entrada->contenido.b_name, sizeof(entrada->contenido.b_name));
+                if (nombre != "." && nombre != "..") {
+                    pendientes.push_back({entrada->contenido.b_inodo, padrePlan, nombre,
+                        nodo.ruta + "/" + nombre, {}});
+                }
+            }
+        }
+    }
+    if (plan.size() > static_cast<std::size_t>(contexto.estado.superblock.s_free_inodes_count)) {
+        return error("no hay suficientes inodos libres para la copia");
+    }
+
+    TransaccionDisco transaccion(contexto.disco);
+    std::vector<int> creados;
+    for (const auto& nodo : plan) {
+        const int padreIndex = nodo.padre < 0 ? contexto.destinoIndex : creados[nodo.padre];
+        Inode padre{};
+        if (!leerInodoAsignado(contexto.disco, contexto.estado, padreIndex, padre)) {
+            return error("no fue posible leer la carpeta padre de la copia");
+        }
+        int nuevoIndex = -1;
+        if (nodo.inodo.i_type == '0') {
+            const auto nuevo = createDirectory(contexto.disco, contexto.estado, padreIndex,
+                padre, nodo.nombre, session);
+            if (nuevo) {
+                nuevoIndex = *nuevo;
+            }
+        } else {
+            const auto archivo = readFile(contexto.particion, nodo.ruta);
+            if (!archivo.success) {
+                return error("no fue posible leer el contenido del origen: " + archivo.message);
+            }
+            const auto libre = std::find(contexto.estado.inodeBitmap.begin(),
+                contexto.estado.inodeBitmap.end(), '0');
+            if (libre != contexto.estado.inodeBitmap.end()) {
+                nuevoIndex = static_cast<int>(std::distance(contexto.estado.inodeBitmap.begin(), libre));
+                if (!createFile(contexto.disco, contexto.estado, padreIndex, padre,
+                    nodo.nombre, archivo.content, session)) {
+                    nuevoIndex = -1;
+                }
+            }
+        }
+        Inode nuevo{};
+        if (nuevoIndex < 0 || !readInode(contexto.disco, contexto.estado.superblock, nuevoIndex, nuevo)) {
+            return error("no hay espacio suficiente o no fue posible crear la copia");
+        }
+        std::copy(std::begin(nodo.inodo.i_perm), std::end(nodo.inodo.i_perm), std::begin(nuevo.i_perm));
+        if (!writeInode(contexto.disco, contexto.estado.superblock, nuevoIndex, nuevo)) {
+            return error("no fue posible guardar los permisos de la copia");
+        }
+        creados.push_back(nuevoIndex);
+    }
+    if (!saveMutableFilesystem(contexto.disco, contexto.particion, contexto.estado)
+        || !transaccion.confirmar()) {
+        return error("no fue posible finalizar la copia y actualizar sus metadatos");
+    }
+    return {true, "COPY: " + contexto.ruta + " copiado correctamente en " + contexto.rutaDestino
+        + (omitidos > 0 ? "; " + std::to_string(omitidos)
+            + " elementos omitidos por falta de permiso de lectura" : "")};
+}
+
+FilesystemResult FilesystemManager::executeMove(
+    const commands::Command& command,
+    const MountManager& mountManager,
+    const SessionInfo& session
+) const {
+    const auto error = [](const std::string& mensaje) {
+        return FilesystemResult{false, "MOVE: " + mensaje};
+    };
+    if (command.name != "move") {
+        return error("el comando recibido no es válido");
+    }
+    ContextoTraslado contexto;
+    std::string mensaje;
+    if (!prepararTraslado(*this, command, mountManager, session, contexto, mensaje)) {
+        return error(mensaje);
+    }
+    if (!canWrite(contexto.origen.objeto, session)) {
+        return error("no tiene permiso de escritura sobre el origen");
+    }
+    std::set<int> bloques;
+    std::vector<int> datos;
+    std::vector<EntradaCarpeta> entradas;
+    if (!reunirBloques(contexto.disco, contexto.estado, contexto.origen.objeto, bloques, datos)) {
+        return error("el origen contiene apuntadores inválidos");
+    }
+    std::optional<EntradaCarpeta> referenciaPadre;
+    if (contexto.origen.objeto.i_type == '0') {
+        if (!leerEntradasCarpeta(contexto.disco, contexto.estado, datos, entradas)) {
+            return error("la carpeta de origen es inválida");
+        }
+        for (const auto& entrada : entradas) {
+            if (fixedString(entrada.contenido.b_name, sizeof(entrada.contenido.b_name)) == "..") {
+                referenciaPadre = entrada;
+            }
+        }
+        if (!referenciaPadre || referenciaPadre->contenido.b_inodo != contexto.origen.padreIndex) {
+            return error("la carpeta de origen no tiene una referencia válida a su padre");
+        }
+    }
+    TransaccionDisco transaccion(contexto.disco);
+    if (!addDirectoryEntry(contexto.disco, contexto.estado, contexto.destinoIndex,
+        contexto.destino, contexto.nombre, contexto.origen.objetoIndex)) {
+        return error("no hay espacio suficiente o no fue posible actualizar el destino");
+    }
+    FolderBlock origen{};
+    if (!readObject(contexto.disco,
+        blockPosition(contexto.estado.superblock, contexto.origen.bloqueIndex), origen)) {
+        return error("no fue posible leer la entrada de origen");
+    }
+    origen.b_content[contexto.origen.posicion] = Content{};
+    origen.b_content[contexto.origen.posicion].b_inodo = -1;
+    contexto.origen.padre.i_mtime = std::time(nullptr);
+    if (!writeObject(contexto.disco,
+            blockPosition(contexto.estado.superblock, contexto.origen.bloqueIndex), origen)
+        || !writeInode(contexto.disco, contexto.estado.superblock,
+            contexto.origen.padreIndex, contexto.origen.padre)) {
+        return error("no fue posible retirar la referencia de origen");
+    }
+    if (referenciaPadre) {
+        FolderBlock carpeta{};
+        const auto posicion = blockPosition(contexto.estado.superblock, referenciaPadre->bloqueIndex);
+        if (!readObject(contexto.disco, posicion, carpeta)) {
+            return error("no fue posible leer la referencia al padre anterior");
+        }
+        carpeta.b_content[referenciaPadre->posicion].b_inodo = contexto.destinoIndex;
+        if (!writeObject(contexto.disco, posicion, carpeta)) {
+            return error("no fue posible actualizar el padre de la carpeta movida");
+        }
+    }
+    if (!saveMutableFilesystem(contexto.disco, contexto.particion, contexto.estado)
+        || !transaccion.confirmar()) {
+        return error("no fue posible finalizar el movimiento y actualizar sus metadatos");
+    }
+    return {true, "MOVE: " + contexto.ruta + " movido correctamente a " + contexto.rutaDestino};
 }
 
 FilesystemResult FilesystemManager::executeRemove(

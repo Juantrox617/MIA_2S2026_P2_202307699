@@ -227,17 +227,28 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                     output << result.message;
                     success = result.success && success;
                 }
-            } else if (line.command.name == "remove" || line.command.name == "rename") {
+            } else if (line.command.name == "remove" || line.command.name == "rename"
+                || line.command.name == "copy" || line.command.name == "move") {
                 if (!userManager_.activeSession()) {
-                    output << (line.command.name == "remove" ? "REMOVE" : "RENAME")
+                    const std::string nombre = line.command.name == "remove" ? "REMOVE"
+                        : line.command.name == "rename" ? "RENAME"
+                        : line.command.name == "copy" ? "COPY" : "MOVE";
+                    output << nombre
                         << ": debe iniciar sesión antes de ejecutar este comando";
                     success = false;
                 } else {
                     const SessionInfo sesion = *userManager_.activeSession();
                     const auto result = ejecutarConJournal(line.command, sesion, [&] {
-                        return line.command.name == "remove"
-                            ? filesystemManager_.executeRemove(line.command, mountManager_, sesion)
-                            : filesystemManager_.executeRename(line.command, mountManager_, sesion);
+                        if (line.command.name == "remove") {
+                            return filesystemManager_.executeRemove(line.command, mountManager_, sesion);
+                        }
+                        if (line.command.name == "rename") {
+                            return filesystemManager_.executeRename(line.command, mountManager_, sesion);
+                        }
+                        if (line.command.name == "copy") {
+                            return filesystemManager_.executeCopy(line.command, mountManager_, sesion);
+                        }
+                        return filesystemManager_.executeMove(line.command, mountManager_, sesion);
                     });
                     output << result.message;
                     success = result.success && success;
