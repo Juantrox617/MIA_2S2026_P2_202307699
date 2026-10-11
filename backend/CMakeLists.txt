@@ -201,6 +201,27 @@ endif()
 
 include(CTest)
 
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_busqueda_propietarios.cpp")
+  add_executable(
+    prueba_busqueda_propietarios
+    tests/prueba_busqueda_propietarios.cpp
+  )
+  target_link_libraries(
+    prueba_busqueda_propietarios
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_busqueda_propietarios
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME busqueda_propietarios
+    COMMAND prueba_busqueda_propietarios
+  )
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_copia_movimiento.cpp")
   add_executable(
     prueba_copia_movimiento

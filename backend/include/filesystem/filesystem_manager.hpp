@@ -74,6 +74,17 @@ public:
         const MountManager& mountManager,
         const SessionInfo& session
     ) const;
+    FilesystemResult executeFind(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session
+    ) const;
+    FilesystemResult executeChown(
+        const commands::Command& command,
+        const MountManager& mountManager,
+        const SessionInfo& session,
+        int nuevoUid
+    ) const;
 
 private:
     FilesystemResult formatearParticion(

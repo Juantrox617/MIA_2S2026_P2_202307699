@@ -250,6 +250,31 @@ const std::optional<SessionInfo>& UserManager::activeSession() const {
     return session_;
 }
 
+std::optional<int> UserManager::buscarIdUsuario(
+    const MountedPartition& particion,
+    const FilesystemManager& sistema,
+    const std::string& usuario,
+    std::string& error
+) const {
+    if (!validValue(usuario) || usuario.find('\0') != std::string::npos) {
+        error = "el nombre de usuario es inválido";
+        return std::nullopt;
+    }
+    const auto archivo = loadUsers(particion, sistema, error);
+    if (!archivo) {
+        return std::nullopt;
+    }
+    const auto encontrado = std::find_if(archivo->records.begin(), archivo->records.end(),
+        [&](const UserRecord& registro) {
+            return registro.id > 0 && registro.type == 'U' && registro.user == usuario;
+        });
+    if (encontrado == archivo->records.end()) {
+        error = "el nuevo propietario no existe o está eliminado";
+        return std::nullopt;
+    }
+    return encontrado->id;
+}
+
 UserResult UserManager::executeLogin(
     const commands::Command& command,
     const MountManager& mountManager,

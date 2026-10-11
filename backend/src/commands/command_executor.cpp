@@ -43,6 +43,11 @@ FilesystemResult CommandExecutor::ejecutarConJournal(
                     contenido += ' ';
                 }
                 contenido += "-" + parametro.name + "=" + *parametro.value;
+            } else if (comando.name == "chown" && parametro.name == "r" && !parametro.value) {
+                if (!contenido.empty()) {
+                    contenido += ' ';
+                }
+                contenido += "-r";
             }
         }
     }
@@ -250,6 +255,39 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                         }
                         return filesystemManager_.executeMove(line.command, mountManager_, sesion);
                     });
+                    output << result.message;
+                    success = result.success && success;
+                }
+            } else if (line.command.name == "find" || line.command.name == "chown") {
+                if (!userManager_.activeSession()) {
+                    output << (line.command.name == "find" ? "FIND" : "CHOWN")
+                        << ": debe iniciar sesión antes de ejecutar este comando";
+                    success = false;
+                } else {
+                    const SessionInfo sesion = *userManager_.activeSession();
+                    const auto cambiarPropietario = [&]() -> FilesystemResult {
+                        const auto particion = mountManager_.findById(sesion.mountId);
+                        if (!particion) {
+                            return {false, "CHOWN: la partición de la sesión ya no está montada"};
+                        }
+                        std::string usuario;
+                        for (const auto& parametro : line.command.parameters) {
+                            if (parametro.name == "usuario" && parametro.value) {
+                                usuario = *parametro.value;
+                            }
+                        }
+                        std::string error;
+                        const auto uid = userManager_.buscarIdUsuario(
+                            *particion, filesystemManager_, usuario, error
+                        );
+                        if (!uid) {
+                            return {false, "CHOWN: " + error};
+                        }
+                        return filesystemManager_.executeChown(line.command, mountManager_, sesion, *uid);
+                    };
+                    const auto result = line.command.name == "find"
+                        ? filesystemManager_.executeFind(line.command, mountManager_, sesion)
+                        : ejecutarConJournal(line.command, sesion, cambiarPropietario);
                     output << result.message;
                     success = result.success && success;
                 }

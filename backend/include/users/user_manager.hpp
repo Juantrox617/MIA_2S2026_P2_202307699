@@ -21,6 +21,12 @@ public:
         const FilesystemManager& filesystemManager
     );
     const std::optional<SessionInfo>& activeSession() const;
+    std::optional<int> buscarIdUsuario(
+        const MountedPartition& particion,
+        const FilesystemManager& sistema,
+        const std::string& usuario,
+        std::string& error
+    ) const;
 
 private:
     UserResult executeLogin(

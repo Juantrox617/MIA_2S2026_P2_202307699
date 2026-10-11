@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -811,6 +812,54 @@ bool leerEntradasCarpeta(
     return true;
 }
 
+std::vector<std::string_view> caracteres(const std::string& valor) {
+    std::vector<std::string_view> resultado;
+    for (std::size_t inicio = 0; inicio < valor.size();) {
+        const auto primero = static_cast<unsigned char>(valor[inicio]);
+        std::size_t longitud = primero >= 0xC2 && primero <= 0xDF ? 2
+            : primero >= 0xE0 && primero <= 0xEF ? 3
+            : primero >= 0xF0 && primero <= 0xF4 ? 4 : 1;
+        bool valido = inicio + longitud <= valor.size();
+        for (std::size_t indice = 1; valido && indice < longitud; ++indice) {
+            const auto siguiente = static_cast<unsigned char>(valor[inicio + indice]);
+            valido = (siguiente & 0xC0) == 0x80;
+        }
+        if (!valido) {
+            longitud = 1;
+        }
+        resultado.emplace_back(valor.data() + inicio, longitud);
+        inicio += longitud;
+    }
+    return resultado;
+}
+
+bool coincideNombre(const std::string& nombre, const std::string& patron) {
+    const auto letras = caracteres(nombre);
+    const auto simbolos = caracteres(patron);
+    if (simbolos.size() > letras.size()) {
+        return false;
+    }
+    std::vector<bool> anterior(letras.size() + 1, false);
+    anterior[0] = true;
+    for (const auto simbolo : simbolos) {
+        std::vector<bool> actual(letras.size() + 1, false);
+        for (std::size_t indice = 1; indice <= letras.size(); ++indice) {
+            actual[indice] = simbolo == "*" ? anterior[indice - 1] || actual[indice - 1]
+                : anterior[indice - 1] && (simbolo == "?" || simbolo == letras[indice - 1]);
+        }
+        anterior.swap(actual);
+    }
+    return anterior.back();
+}
+
+bool rutaConsultaValida(const std::string& ruta) {
+    if (ruta.empty() || ruta.front() != '/' || ruta.find('\0') != std::string::npos) {
+        return false;
+    }
+    const auto componentes = splitPath(ruta);
+    return std::all_of(componentes.begin(), componentes.end(), validPathComponent);
+}
+
 bool rutaEntradaValida(const std::string& ruta) {
     if (ruta.empty() || ruta.front() != '/' || ruta.find('\0') != std::string::npos) {
         return false;
@@ -1438,6 +1487,248 @@ FilesystemResult FilesystemManager::executeRename(
         return error("no fue posible finalizar el cambio de nombre");
     }
     return {true, "RENAME: " + ruta + " renombrado correctamente como " + nombre};
+}
+
+FilesystemResult FilesystemManager::executeFind(
+    const commands::Command& command,
+    const MountManager& mountManager,
+    const SessionInfo& session
+) const {
+    const auto error = [](const std::string& mensaje) {
+        return FilesystemResult{false, "FIND: " + mensaje};
+    };
+    if (command.name != "find") {
+        return error("el comando recibido no es válido");
+    }
+    std::string ruta;
+    std::string patron;
+    for (const auto& parametro : command.parameters) {
+        if (parametro.name != "path" && parametro.name != "name") {
+            return error("el parámetro -" + parametro.name + " no es reconocido");
+        }
+        if (!parametro.value) {
+            return error("el parámetro -" + parametro.name + " requiere un valor");
+        }
+        (parametro.name == "path" ? ruta : patron) = *parametro.value;
+    }
+    if (!rutaConsultaValida(ruta)) {
+        return error("-path debe ser una ruta absoluta, sin . ni .. y con nombres de hasta 12 bytes");
+    }
+    if (patron.empty() || patron.find_first_of("/\r\n") != std::string::npos
+        || patron.find('\0') != std::string::npos) {
+        return error("-name requiere un nombre o patrón no vacío y sin /");
+    }
+    const auto montada = mountManager.findById(session.mountId);
+    if (!montada) {
+        return error("la partición de la sesión ya no está montada");
+    }
+    const auto superbloque = readSuperblock(*montada);
+    if (!superbloque) {
+        return error("la partición no contiene EXT2 o EXT3 válido");
+    }
+    std::fstream disco(montada->path, std::ios::binary | std::ios::in | std::ios::out);
+    MutableFilesystem estado;
+    if (!disco || !loadMutableFilesystem(disco, *superbloque, estado)) {
+        return error("no fue posible leer el disco o sus bitmaps");
+    }
+    int inicio = 0;
+    Inode carpeta{};
+    const auto componentes = splitPath(ruta);
+    std::string rutaInicial = "/";
+    if (componentes.empty()) {
+        if (!leerInodoAsignado(disco, estado, inicio, carpeta)) {
+            return error("el inodo raíz es inválido");
+        }
+    } else {
+        EntradaEncontrada encontrada;
+        std::string mensaje;
+        if (!localizarEntrada(disco, estado, ruta, encontrada, mensaje)) {
+            return error(mensaje);
+        }
+        inicio = encontrada.objetoIndex;
+        carpeta = encontrada.objeto;
+        rutaInicial.clear();
+        for (const auto& componente : componentes) {
+            rutaInicial += '/' + componente;
+        }
+    }
+    if (carpeta.i_type != '0') {
+        return error("-path debe corresponder a una carpeta");
+    }
+    if (!canRead(carpeta, session)) {
+        return error("no tiene permiso de lectura en la carpeta inicial");
+    }
+    struct Nodo {
+        int indice;
+        std::size_t padre;
+        std::size_t nivel;
+        std::string nombre;
+        bool visible;
+    };
+    std::vector<Nodo> arbol;
+    std::vector<Nodo> pendientes{{inicio, 0, 0, rutaInicial, false}};
+    std::set<int> visitados;
+    std::size_t coincidencias = 0;
+    while (!pendientes.empty()) {
+        Nodo nodo = std::move(pendientes.back());
+        pendientes.pop_back();
+        Inode inodo{};
+        if (!visitados.insert(nodo.indice).second
+            || !leerInodoAsignado(disco, estado, nodo.indice, inodo)) {
+            return error("el árbol contiene un inodo inválido, repetido o un ciclo");
+        }
+        if (!canRead(inodo, session)) {
+            continue;
+        }
+        std::set<int> bloques;
+        std::vector<int> datos;
+        if (!reunirBloques(disco, estado, inodo, bloques, datos)) {
+            return error("el árbol contiene bloques inválidos");
+        }
+        nodo.visible = nodo.nivel > 0 && coincideNombre(nodo.nombre, patron);
+        coincidencias += nodo.visible ? 1 : 0;
+        const std::size_t padre = arbol.size();
+        arbol.push_back(std::move(nodo));
+        if (inodo.i_type == '0') {
+            std::vector<EntradaCarpeta> entradas;
+            if (!leerEntradasCarpeta(disco, estado, datos, entradas)) {
+                return error("el árbol contiene entradas de carpeta inválidas");
+            }
+            for (auto entrada = entradas.rbegin(); entrada != entradas.rend(); ++entrada) {
+                const auto nombre = fixedString(entrada->contenido.b_name, sizeof(Content::b_name));
+                if (nombre != "." && nombre != "..") {
+                    pendientes.push_back({entrada->contenido.b_inodo, padre,
+                        arbol[padre].nivel + 1, nombre, false});
+                }
+            }
+        }
+    }
+    for (std::size_t indice = arbol.size(); indice > 1; --indice) {
+        if (arbol[indice - 1].visible) {
+            arbol[arbol[indice - 1].padre].visible = true;
+        }
+    }
+    std::ostringstream salida;
+    salida << "FIND: " << coincidencias << " coincidencias\n" << rutaInicial;
+    for (std::size_t indice = 1; indice < arbol.size(); ++indice) {
+        if (arbol[indice].visible) {
+            salida << '\n' << std::string(arbol[indice].nivel * 2, ' ')
+                << "|_ " << arbol[indice].nombre;
+        }
+    }
+    return {true, salida.str()};
+}
+
+FilesystemResult FilesystemManager::executeChown(
+    const commands::Command& command,
+    const MountManager& mountManager,
+    const SessionInfo& session,
+    int nuevoUid
+) const {
+    const auto error = [](const std::string& mensaje) {
+        return FilesystemResult{false, "CHOWN: " + mensaje};
+    };
+    if (command.name != "chown") {
+        return error("el comando recibido no es válido");
+    }
+    std::string ruta;
+    std::string usuario;
+    bool recursivo = false;
+    for (const auto& parametro : command.parameters) {
+        if (parametro.name == "r") {
+            if (parametro.value) {
+                return error("el parámetro -r no recibe un valor");
+            }
+            recursivo = true;
+        } else if (parametro.name == "path" || parametro.name == "usuario") {
+            if (!parametro.value) {
+                return error("el parámetro -" + parametro.name + " requiere un valor");
+            }
+            (parametro.name == "path" ? ruta : usuario) = *parametro.value;
+        } else {
+            return error("el parámetro -" + parametro.name + " no es reconocido");
+        }
+    }
+    if (!rutaConsultaValida(ruta)) {
+        return error("-path debe ser una ruta absoluta, sin . ni .. y con nombres de hasta 12 bytes");
+    }
+    if (usuario.empty() || nuevoUid <= 0) {
+        return error("-usuario debe indicar un propietario existente");
+    }
+    const auto montada = mountManager.findById(session.mountId);
+    if (!montada) {
+        return error("la partición de la sesión ya no está montada");
+    }
+    const auto superbloque = readSuperblock(*montada);
+    if (!superbloque) {
+        return error("la partición no contiene EXT2 o EXT3 válido");
+    }
+    std::fstream disco(montada->path, std::ios::binary | std::ios::in | std::ios::out);
+    MutableFilesystem estado;
+    if (!disco || !loadMutableFilesystem(disco, *superbloque, estado)) {
+        return error("no fue posible leer el disco o sus bitmaps");
+    }
+    int inicio = 0;
+    if (!splitPath(ruta).empty()) {
+        EntradaEncontrada encontrada;
+        std::string mensaje;
+        if (!localizarEntrada(disco, estado, ruta, encontrada, mensaje)) {
+            return error(mensaje);
+        }
+        inicio = encontrada.objetoIndex;
+    }
+    std::vector<int> pendientes{inicio};
+    std::set<int> visitados;
+    std::vector<std::pair<int, Inode>> objetos;
+    while (!pendientes.empty()) {
+        const int indice = pendientes.back();
+        pendientes.pop_back();
+        Inode inodo{};
+        if (!visitados.insert(indice).second || !leerInodoAsignado(disco, estado, indice, inodo)) {
+            return error("el árbol contiene un inodo inválido, repetido o un ciclo");
+        }
+        if (session.user != "root" && session.uid != inodo.i_uid) {
+            return error("solo root o el propietario puede cambiar el propietario;"
+                " no se realizó ningún cambio");
+        }
+        std::set<int> bloques;
+        std::vector<int> datos;
+        if (!reunirBloques(disco, estado, inodo, bloques, datos)) {
+            return error("el árbol contiene bloques inválidos");
+        }
+        objetos.emplace_back(indice, inodo);
+        if (recursivo && inodo.i_type == '0') {
+            std::vector<EntradaCarpeta> entradas;
+            if (!leerEntradasCarpeta(disco, estado, datos, entradas)) {
+                return error("el árbol contiene entradas de carpeta inválidas");
+            }
+            for (const auto& entrada : entradas) {
+                const auto nombre = fixedString(entrada.contenido.b_name, sizeof(Content::b_name));
+                if (nombre != "." && nombre != "..") {
+                    pendientes.push_back(entrada.contenido.b_inodo);
+                }
+            }
+        }
+    }
+    TransaccionDisco transaccion(disco);
+    std::size_t cambiados = 0;
+    const auto fecha = std::time(nullptr);
+    for (auto& objeto : objetos) {
+        if (objeto.second.i_uid == nuevoUid) {
+            continue;
+        }
+        objeto.second.i_uid = nuevoUid;
+        objeto.second.i_mtime = fecha;
+        if (!writeInode(disco, *superbloque, objeto.first, objeto.second)) {
+            return error("no fue posible actualizar los propietarios");
+        }
+        ++cambiados;
+    }
+    if (!transaccion.confirmar()) {
+        return error("no fue posible finalizar el cambio de propietario");
+    }
+    return {true, "CHOWN: propietario actualizado a " + usuario + " en "
+        + std::to_string(cambiados) + " archivos o carpetas"};
 }
 
 FilesystemResult FilesystemManager::executeMkfs(
