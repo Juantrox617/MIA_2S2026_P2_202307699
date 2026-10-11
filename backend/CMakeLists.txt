@@ -83,6 +83,7 @@ target_link_libraries(
 add_library(
   extreamfs_filesystem
   src/filesystem/filesystem_manager.cpp
+  src/filesystem/administrador_journal.cpp
 )
 
 target_include_directories(
@@ -199,6 +200,27 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 include(CTest)
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_journal.cpp")
+  add_executable(
+    prueba_journal
+    tests/prueba_journal.cpp
+  )
+  target_link_libraries(
+    prueba_journal
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_journal
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME journal
+    COMMAND prueba_journal
+  )
+endif()
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_formateo_ext3.cpp")
   add_executable(

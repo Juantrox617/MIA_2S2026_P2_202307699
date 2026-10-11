@@ -6,6 +6,71 @@
 
 namespace commands {
 
+FilesystemResult CommandExecutor::ejecutarConJournal(
+    const Command& comando,
+    const SessionInfo& sesion,
+    const std::function<FilesystemResult()>& accion
+) {
+    const auto particion = mountManager_.findById(sesion.mountId);
+    if (!particion) {
+        return accion();
+    }
+    const auto superbloque = filesystemManager_.readSuperblock(*particion);
+    if (!superbloque || superbloque->s_filesystem_type != 3) {
+        return accion();
+    }
+    const auto espacio = administradorJournal_.verificarEspacio(*particion);
+    if (!espacio.success) {
+        return {false, espacio.message};
+    }
+
+    auto resultado = accion();
+    if (!resultado.success) {
+        return resultado;
+    }
+
+    std::string ruta = "/users.txt";
+    std::string contenido;
+    if (comando.name == "mkfile" || comando.name == "mkdir") {
+        for (const auto& parametro : comando.parameters) {
+            if (parametro.name == "path" && parametro.value) {
+                ruta = *parametro.value;
+            }
+        }
+        if (comando.name == "mkfile") {
+            const auto archivo = filesystemManager_.readFile(*particion, ruta);
+            if (!archivo.success) {
+                resultado.message += "\nJOURNALING: la operación se ejecutó, pero no se pudo leer"
+                    " el contenido para registrarla";
+                resultado.success = false;
+                return resultado;
+            }
+            contenido = archivo.content;
+        }
+    } else {
+        for (const auto& parametro : comando.parameters) {
+            if (parametro.value && parametro.name != "pass") {
+                if (!contenido.empty()) {
+                    contenido += ' ';
+                }
+                contenido += "-" + parametro.name + "=" + *parametro.value;
+            }
+        }
+    }
+
+    const auto registro = administradorJournal_.registrar(
+        *particion, comando.name, ruta, contenido
+    );
+    if (!registro.success) {
+        resultado.success = false;
+        resultado.message += "\nJOURNALING: la operación se ejecutó, pero no quedó registrada. "
+            + registro.message;
+    } else if (!registro.message.empty()) {
+        resultado.message += '\n' + registro.message;
+    }
+    return resultado;
+}
+
 ExecutionResult CommandExecutor::executeScript(std::string_view script, bool confirmDeletions) {
     const std::lock_guard<std::mutex> lock(executionMutex_);
     const std::vector<ParsedLine> lines = parseScript(script);
@@ -131,10 +196,13 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                     output << "MKFILE: debe iniciar sesión antes de ejecutar este comando";
                     success = false;
                 } else {
-                    const FilesystemResult result = filesystemManager_.executeMkfile(
-                        line.command,
-                        mountManager_,
-                        *userManager_.activeSession()
+                    const SessionInfo sesion = *userManager_.activeSession();
+                    const FilesystemResult result = ejecutarConJournal(
+                        line.command, sesion, [&] {
+                            return filesystemManager_.executeMkfile(
+                                line.command, mountManager_, sesion
+                            );
+                        }
                     );
                     output << result.message;
                     success = result.success && success;
@@ -144,10 +212,13 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                     output << "MKDIR: debe iniciar sesión antes de ejecutar este comando";
                     success = false;
                 } else {
-                    const FilesystemResult result = filesystemManager_.executeMkdir(
-                        line.command,
-                        mountManager_,
-                        *userManager_.activeSession()
+                    const SessionInfo sesion = *userManager_.activeSession();
+                    const FilesystemResult result = ejecutarConJournal(
+                        line.command, sesion, [&] {
+                            return filesystemManager_.executeMkdir(
+                                line.command, mountManager_, sesion
+                            );
+                        }
                     );
                     output << result.message;
                     success = result.success && success;
@@ -156,10 +227,22 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                 || line.command.name == "mkgrp" || line.command.name == "rmgrp"
                 || line.command.name == "mkusr" || line.command.name == "rmusr"
                 || line.command.name == "chgrp") {
-                const UserResult result = userManager_.execute(
-                    line.command,
-                    mountManager_,
-                    filesystemManager_
+                const auto ejecutarUsuario = [&] {
+                    const auto resultado = userManager_.execute(
+                        line.command, mountManager_, filesystemManager_
+                    );
+                    return FilesystemResult{resultado.success, resultado.message};
+                };
+                const auto sesion = userManager_.activeSession();
+                const auto result = sesion && line.command.name != "login"
+                    && line.command.name != "logout"
+                    ? ejecutarConJournal(line.command, *sesion, ejecutarUsuario)
+                    : ejecutarUsuario();
+                output << result.message;
+                success = result.success && success;
+            } else if (line.command.name == "journaling") {
+                const auto result = administradorJournal_.ejecutarConsulta(
+                    line.command, mountManager_
                 );
                 output << result.message;
                 success = result.success && success;
