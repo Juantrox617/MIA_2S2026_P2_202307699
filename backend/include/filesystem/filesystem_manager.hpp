@@ -56,7 +56,10 @@ public:
     ) const;
 
 private:
-    FilesystemResult formatExt2(const MountedPartition& partition) const;
+    FilesystemResult formatearParticion(
+        const MountedPartition& partition,
+        int tipoSistema
+    ) const;
     bool canRead(const Inode& inode, const SessionInfo& session) const;
     bool updateAccessTime(
         const MountedPartition& partition,

@@ -1,4 +1,5 @@
 #include "filesystem/filesystem_manager.hpp"
+#include "filesystem/estructuras_journal.hpp"
 
 #include <algorithm>
 #include <array>
@@ -665,9 +666,10 @@ FilesystemResult FilesystemManager::executeMkfs(
         return filesystemError("el comando recibido no es válido");
     }
 
-    const std::unordered_set<std::string> allowed{"id", "type"};
+    const std::unordered_set<std::string> allowed{"id", "type", "fs"};
     std::string id;
     std::string type = "full";
+    std::string fs = "2fs";
     for (const commands::Parameter& parameter : command.parameters) {
         if (allowed.find(parameter.name) == allowed.end()) {
             return filesystemError("el parámetro -" + parameter.name + " no es reconocido");
@@ -677,8 +679,10 @@ FilesystemResult FilesystemManager::executeMkfs(
         }
         if (parameter.name == "id") {
             id = *parameter.value;
-        } else {
+        } else if (parameter.name == "type") {
             type = commands::lower(*parameter.value);
+        } else {
+            fs = commands::lower(*parameter.value);
         }
     }
 
@@ -688,20 +692,30 @@ FilesystemResult FilesystemManager::executeMkfs(
     if (type != "full") {
         return filesystemError("el único tipo de formateo admitido es full");
     }
+    if (fs != "2fs" && fs != "3fs") {
+        return filesystemError("el parámetro -fs solo admite 2fs o 3fs");
+    }
     const auto mounted = mountManager.findById(id);
     if (!mounted) {
         return filesystemError("no existe una partición montada con el id indicado");
     }
-    return formatExt2(*mounted);
+    return formatearParticion(*mounted, fs == "3fs" ? 3 : 2);
 }
 
-FilesystemResult FilesystemManager::formatExt2(const MountedPartition& partition) const {
+FilesystemResult FilesystemManager::formatearParticion(
+    const MountedPartition& partition,
+    int tipoSistema
+) const {
+    const long long reservaJournal = tipoSistema == 3
+        ? static_cast<long long>(espacioJournal)
+        : 0;
     const long long denominator = 4LL + static_cast<long long>(sizeof(Inode))
         + 3LL * static_cast<long long>(sizeof(FileBlock));
     const long long available = static_cast<long long>(partition.size)
-        - static_cast<long long>(sizeof(Superblock));
+        - static_cast<long long>(sizeof(Superblock)) - reservaJournal;
     if (available <= 0) {
-        return filesystemError("la partición es demasiado pequeña para EXT2");
+        return filesystemError("la partición es demasiado pequeña para EXT"
+            + std::to_string(tipoSistema));
     }
 
     const long long inodeCountLong = available / denominator;
@@ -711,8 +725,28 @@ FilesystemResult FilesystemManager::formatExt2(const MountedPartition& partition
     const int inodeCount = static_cast<int>(inodeCountLong);
     const int blockCount = inodeCount * 3;
 
+    const long long bitmapInodos = static_cast<long long>(partition.start)
+        + static_cast<long long>(sizeof(Superblock)) + reservaJournal;
+    const long long bitmapBloques = bitmapInodos + inodeCount;
+    const long long inicioInodos = bitmapBloques + blockCount;
+    const long long inicioBloques = inicioInodos
+        + inodeCountLong * static_cast<long long>(sizeof(Inode));
+    const long long filesystemEnd = inicioBloques
+        + static_cast<long long>(blockCount) * static_cast<long long>(sizeof(FileBlock));
+    const long long partitionEnd = static_cast<long long>(partition.start) + partition.size;
+    if (filesystemEnd > partitionEnd || partitionEnd > std::numeric_limits<int>::max()) {
+        return filesystemError("el cálculo de estructuras excede la partición");
+    }
+
+    std::error_code sizeError;
+    const std::uintmax_t diskSize = std::filesystem::file_size(partition.path, sizeError);
+    if (sizeError || partition.start < 0 || partition.size <= 0
+        || static_cast<std::uintmax_t>(partitionEnd) > diskSize) {
+        return filesystemError("los límites de la partición son inválidos");
+    }
+
     Superblock superblock{};
-    superblock.s_filesystem_type = 2;
+    superblock.s_filesystem_type = tipoSistema;
     superblock.s_inodes_count = inodeCount;
     superblock.s_blocks_count = blockCount;
     superblock.s_free_blocks_count = blockCount - 2;
@@ -723,27 +757,12 @@ FilesystemResult FilesystemManager::formatExt2(const MountedPartition& partition
     superblock.s_magic = 0xEF53;
     superblock.s_inode_s = static_cast<int>(sizeof(Inode));
     superblock.s_block_s = static_cast<int>(sizeof(FileBlock));
-    superblock.s_firts_ino = 2;
+    superblock.s_firts_ino = inodeCount > 2 ? 2 : -1;
     superblock.s_first_blo = 2;
-    superblock.s_bm_inode_start = partition.start + static_cast<int>(sizeof(Superblock));
-    superblock.s_bm_block_start = superblock.s_bm_inode_start + inodeCount;
-    superblock.s_inode_start = superblock.s_bm_block_start + blockCount;
-    superblock.s_block_start = superblock.s_inode_start
-        + inodeCount * static_cast<int>(sizeof(Inode));
-
-    const long long filesystemEnd = static_cast<long long>(superblock.s_block_start)
-        + static_cast<long long>(blockCount) * static_cast<long long>(sizeof(FileBlock));
-    const long long partitionEnd = static_cast<long long>(partition.start) + partition.size;
-    if (filesystemEnd > partitionEnd) {
-        return filesystemError("el cálculo de estructuras excede la partición");
-    }
-
-    std::error_code sizeError;
-    const std::uintmax_t diskSize = std::filesystem::file_size(partition.path, sizeError);
-    if (sizeError || partition.start < 0 || partition.size <= 0
-        || partitionEnd > static_cast<long long>(diskSize)) {
-        return filesystemError("los límites de la partición son inválidos");
-    }
+    superblock.s_bm_inode_start = static_cast<int>(bitmapInodos);
+    superblock.s_bm_block_start = static_cast<int>(bitmapBloques);
+    superblock.s_inode_start = static_cast<int>(inicioInodos);
+    superblock.s_block_start = static_cast<int>(inicioBloques);
 
     std::fstream disk(partition.path, std::ios::binary | std::ios::in | std::ios::out);
     if (!disk) {
@@ -752,7 +771,7 @@ FilesystemResult FilesystemManager::formatExt2(const MountedPartition& partition
 
     const std::array<char, 1024> zeros{};
     int remaining = partition.size;
-    int cursor = partition.start;
+    std::streamoff cursor = partition.start;
     while (remaining > 0) {
         const int amount = std::min(remaining, static_cast<int>(zeros.size()));
         if (!writeBytes(disk, cursor, zeros.data(), static_cast<std::size_t>(amount))) {
@@ -764,6 +783,17 @@ FilesystemResult FilesystemManager::formatExt2(const MountedPartition& partition
 
     if (!writeObject(disk, partition.start, superblock)) {
         return filesystemError("no fue posible escribir el superbloque");
+    }
+
+    if (tipoSistema == 3) {
+        const Journal vacio{};
+        for (int indice = 0; indice < capacidadJournal; ++indice) {
+            const std::streamoff posicion = static_cast<std::streamoff>(partition.start)
+                + sizeof(Superblock) + static_cast<std::streamoff>(indice) * sizeof(Journal);
+            if (!writeObject(disk, posicion, vacio)) {
+                return filesystemError("no fue posible inicializar el journal");
+            }
+        }
     }
 
     std::vector<char> inodeBitmap(static_cast<std::size_t>(inodeCount), '0');
@@ -854,30 +884,56 @@ FilesystemResult FilesystemManager::formatExt2(const MountedPartition& partition
     if (sizeError || finalDiskSize != diskSize) {
         return filesystemError("el formateo alteró el tamaño físico del disco");
     }
-    return {true, "MKFS: partición " + partition.id + " formateada correctamente como EXT2"};
+    return {true, "MKFS: partición " + partition.id + " formateada correctamente como EXT"
+        + std::to_string(tipoSistema)};
 }
 
 std::optional<Superblock> FilesystemManager::readSuperblock(
     const MountedPartition& partition
 ) const {
+    std::error_code sizeError;
+    const auto diskSize = std::filesystem::file_size(partition.path, sizeError);
+    const long long partitionEnd = static_cast<long long>(partition.start) + partition.size;
+    if (sizeError || partition.start < 0
+        || partition.size < static_cast<int>(sizeof(Superblock))
+        || partitionEnd > std::numeric_limits<int>::max()
+        || static_cast<std::uintmax_t>(partitionEnd) > diskSize) {
+        return std::nullopt;
+    }
     std::ifstream disk(partition.path, std::ios::binary);
     Superblock superblock{};
     disk.seekg(partition.start);
     if (!disk.read(reinterpret_cast<char*>(&superblock), sizeof(superblock))) {
         return std::nullopt;
     }
-    if (superblock.s_filesystem_type != 2 || superblock.s_magic != 0xEF53
+    if ((superblock.s_filesystem_type != 2 && superblock.s_filesystem_type != 3)
+        || superblock.s_magic != 0xEF53
         || superblock.s_inode_s != static_cast<int>(sizeof(Inode))
-        || superblock.s_block_s != static_cast<int>(sizeof(FileBlock))) {
+        || superblock.s_block_s != static_cast<int>(sizeof(FileBlock))
+        || superblock.s_inodes_count < 2
+        || static_cast<long long>(superblock.s_blocks_count)
+            != 3LL * superblock.s_inodes_count
+        || superblock.s_free_inodes_count < 0
+        || superblock.s_free_inodes_count > superblock.s_inodes_count
+        || superblock.s_free_blocks_count < 0
+        || superblock.s_free_blocks_count > superblock.s_blocks_count) {
         return std::nullopt;
     }
-    const long long partitionEnd = static_cast<long long>(partition.start) + partition.size;
-    const long long filesystemEnd = static_cast<long long>(superblock.s_block_start)
+    const long long reservaJournal = superblock.s_filesystem_type == 3
+        ? static_cast<long long>(espacioJournal)
+        : 0;
+    const long long bitmapInodos = static_cast<long long>(partition.start)
+        + static_cast<long long>(sizeof(Superblock)) + reservaJournal;
+    const long long bitmapBloques = bitmapInodos + superblock.s_inodes_count;
+    const long long inicioInodos = bitmapBloques + superblock.s_blocks_count;
+    const long long inicioBloques = inicioInodos
+        + static_cast<long long>(superblock.s_inodes_count) * superblock.s_inode_s;
+    const long long filesystemEnd = inicioBloques
         + static_cast<long long>(superblock.s_blocks_count) * superblock.s_block_s;
-    if (superblock.s_bm_inode_start < partition.start
-        || superblock.s_bm_block_start < superblock.s_bm_inode_start
-        || superblock.s_inode_start < superblock.s_bm_block_start
-        || superblock.s_block_start < superblock.s_inode_start
+    if (superblock.s_bm_inode_start != bitmapInodos
+        || superblock.s_bm_block_start != bitmapBloques
+        || superblock.s_inode_start != inicioInodos
+        || superblock.s_block_start != inicioBloques
         || filesystemEnd > partitionEnd) {
         return std::nullopt;
     }
@@ -890,7 +946,7 @@ FileReadResult FilesystemManager::readFile(
 ) const {
     const auto superblock = readSuperblock(partition);
     if (!superblock) {
-        return fileError("el sistema de archivos no tiene un formato EXT2 válido");
+        return fileError("el sistema de archivos no tiene un formato EXT2 o EXT3 válido");
     }
 
     std::fstream disk(partition.path, std::ios::binary | std::ios::in | std::ios::out);
@@ -941,7 +997,7 @@ FilesystemResult FilesystemManager::writeFile(
 ) const {
     const auto loadedSuperblock = readSuperblock(partition);
     if (!loadedSuperblock) {
-        return {false, "el sistema de archivos no tiene un formato EXT2 válido"};
+        return {false, "el sistema de archivos no tiene un formato EXT2 o EXT3 válido"};
     }
     if (inodeIndex < 0 || inodeIndex >= loadedSuperblock->s_inodes_count) {
         return {false, "el índice de inodo es inválido"};
@@ -1116,7 +1172,7 @@ FilesystemResult FilesystemManager::executeCat(
     }
     const auto superblock = readSuperblock(*mounted);
     if (!superblock) {
-        return {false, "CAT: la partición no contiene EXT2"};
+        return {false, "CAT: la partición no contiene EXT2 o EXT3 válido"};
     }
 
     std::vector<FileReadResult> files;
@@ -1259,7 +1315,7 @@ FilesystemResult FilesystemManager::executeMkfile(
     }
     const auto loadedSuperblock = readSuperblock(*mounted);
     if (!loadedSuperblock) {
-        return {false, "MKFILE: la partición no contiene EXT2"};
+        return {false, "MKFILE: la partición no contiene EXT2 o EXT3 válido"};
     }
     std::fstream disk(mounted->path, std::ios::binary | std::ios::in | std::ios::out);
     if (!disk) {
@@ -1410,7 +1466,7 @@ FilesystemResult FilesystemManager::executeMkdir(
     }
     const auto loadedSuperblock = readSuperblock(*mounted);
     if (!loadedSuperblock) {
-        return {false, "MKDIR: la partición no contiene EXT2"};
+        return {false, "MKDIR: la partición no contiene EXT2 o EXT3 válido"};
     }
     std::fstream disk(mounted->path, std::ios::binary | std::ios::in | std::ios::out);
     if (!disk) {

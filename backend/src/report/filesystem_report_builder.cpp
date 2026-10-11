@@ -119,7 +119,7 @@ bool loadSnapshot(
     FilesystemManager filesystemManager;
     const auto superblock = filesystemManager.readSuperblock(partition);
     if (!superblock) {
-        error = "la partición no contiene un sistema EXT2 válido";
+        error = "la partición no contiene un sistema EXT2 o EXT3 válido";
         return false;
     }
     snapshot.superblock = *superblock;
@@ -718,7 +718,7 @@ FilesystemReportContent FilesystemReportBuilder::build(
 
     BlockAnalysis analysis;
     if (!analyzeBlocks(disk, snapshot, analysis)) {
-        return {false, false, "", "se encontraron apuntadores inválidos en EXT2"};
+        return {false, false, "", "se encontraron apuntadores inválidos en EXT2 o EXT3"};
     }
     if (name == "block") {
         return {true, false, createBlockDot(disk, snapshot, analysis), ""};

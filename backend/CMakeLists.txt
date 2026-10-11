@@ -200,6 +200,27 @@ endif()
 
 include(CTest)
 
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_formateo_ext3.cpp")
+  add_executable(
+    prueba_formateo_ext3
+    tests/prueba_formateo_ext3.cpp
+  )
+  target_link_libraries(
+    prueba_formateo_ext3
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_formateo_ext3
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME formateo_ext3
+    COMMAND prueba_formateo_ext3
+  )
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_administracion_particiones.cpp")
   add_executable(
     prueba_administracion_particiones
