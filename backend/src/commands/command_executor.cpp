@@ -6,6 +6,34 @@
 
 namespace commands {
 
+LecturaJournal CommandExecutor::consultarJournal(const std::string& id) {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    if (id.empty()) {
+        return {false, "JOURNALING: falta el identificador de la partición", {}};
+    }
+    const auto particion = mountManager_.findById(id);
+    if (!particion) {
+        return {false, "JOURNALING: no existe una partición montada con el id indicado", {}};
+    }
+    return administradorJournal_.leer(*particion);
+}
+
+ResultadoPerdida CommandExecutor::consultarPerdida(const std::string& id) {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    const auto particion = mountManager_.findById(id);
+    if (particion) {
+        const auto reporte = reportesPerdida_.find(particion->id);
+        if (reporte != reportesPerdida_.end()) {
+            return reporte->second;
+        }
+    }
+    ResultadoPerdida resultado;
+    resultado.message = id.empty() ? "LOSS: falta el identificador de la partición"
+        : !particion ? "LOSS: no existe una partición montada con el id indicado"
+        : "LOSS: no hay un reporte de pérdida disponible para esta partición";
+    return resultado;
+}
+
 FilesystemResult CommandExecutor::ejecutarConJournal(
     const Command& comando,
     const SessionInfo& sesion,
@@ -165,9 +193,13 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                         id = commands::lower(*parameter.value);
                     }
                 }
+                const auto particionAnterior = mountManager_.findById(id);
                 const MountResult result = mountManager_.executeUnmount(line.command);
                 output << result.message;
                 success = result.success && success;
+                if (result.success && particionAnterior) {
+                    reportesPerdida_.erase(particionAnterior->id);
+                }
                 if (result.success && session && commands::lower(session->mountId) == id) {
                     Command logout;
                     logout.name = "logout";
@@ -187,6 +219,30 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                 );
                 output << result.message;
                 success = result.success && success;
+                if (result.success) {
+                    for (const auto& parametro : line.command.parameters) {
+                        if (parametro.name == "id" && parametro.value) {
+                            const auto particion = mountManager_.findById(*parametro.value);
+                            if (particion) {
+                                reportesPerdida_.erase(particion->id);
+                            }
+                        }
+                    }
+                }
+            } else if (line.command.name == "loss") {
+                const auto result = filesystemManager_.executeLoss(line.command, mountManager_);
+                output << result.message;
+                success = result.success && success;
+                if (result.success) {
+                    reportesPerdida_[result.id] = result;
+                    const auto sesion = userManager_.activeSession();
+                    if (sesion && commands::lower(sesion->mountId) == commands::lower(result.id)) {
+                        Command logout;
+                        logout.name = "logout";
+                        const auto cerrado = userManager_.execute(logout, mountManager_, filesystemManager_);
+                        output << '\n' << cerrado.message;
+                    }
+                }
             } else if (line.command.name == "cat") {
                 if (!userManager_.activeSession()) {
                     output << "CAT: debe iniciar sesión antes de ejecutar este comando";

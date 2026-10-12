@@ -21,8 +21,25 @@ struct FileReadResult {
     int inodeIndex{-1};
 };
 
+struct BitmapsPerdida {
+    std::string inodos;
+    std::string bloques;
+};
+
+struct ResultadoPerdida {
+    bool success{};
+    std::string message;
+    std::string id;
+    BitmapsPerdida antes;
+    BitmapsPerdida despues;
+};
+
 class FilesystemManager {
 public:
+    ResultadoPerdida executeLoss(
+        const commands::Command& command,
+        const MountManager& mountManager
+    ) const;
     FilesystemResult executeMkfs(
         const commands::Command& command,
         const MountManager& mountManager

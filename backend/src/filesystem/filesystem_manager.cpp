@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -75,18 +76,40 @@ void setName(char* destination, std::size_t size, const std::string& value) {
 
 class TransaccionDisco {
 public:
-    explicit TransaccionDisco(std::fstream& archivo) : disco(archivo), anterior(actual) {
+    explicit TransaccionDisco(std::fstream& archivo, const std::string& rutaDisco = "")
+        : disco(archivo), anterior(actual), temporal(!rutaDisco.empty()),
+          respaldo(temporal ? std::tmpfile() : nullptr), ruta(rutaDisco) {
         actual = this;
     }
     ~TransaccionDisco() {
         actual = anterior;
         if (!confirmada) {
-            for (auto cambio = cambios.rbegin(); cambio != cambios.rend(); ++cambio) {
-                disco.clear();
-                disco.seekp(cambio->posicion);
-                disco.write(cambio->datos.data(), static_cast<std::streamsize>(cambio->datos.size()));
+            std::fstream restauracion;
+            if (temporal) {
+                disco.close();
+                restauracion.rdbuf()->pubsetbuf(nullptr, 0);
+                restauracion.open(ruta, std::ios::binary | std::ios::in | std::ios::out);
             }
-            disco.flush();
+            std::fstream& destino = temporal ? restauracion : disco;
+            for (auto cambio = cambios.rbegin(); cambio != cambios.rend(); ++cambio) {
+                if (temporal) {
+                    cambio->datos.resize(cambio->cantidad);
+                    if (!respaldo || std::fseek(respaldo, cambio->posicionRespaldo, SEEK_SET) != 0
+                        || std::fread(cambio->datos.data(), 1, cambio->cantidad, respaldo) != cambio->cantidad) {
+                        continue;
+                    }
+                }
+                destino.clear();
+                destino.seekp(cambio->posicion);
+                destino.write(cambio->datos.data(), static_cast<std::streamsize>(cambio->datos.size()));
+                if (temporal) {
+                    std::string{}.swap(cambio->datos);
+                }
+            }
+            destino.flush();
+        }
+        if (respaldo) {
+            std::fclose(respaldo);
         }
     }
     TransaccionDisco(const TransaccionDisco&) = delete;
@@ -96,13 +119,24 @@ public:
         if (&archivo != &disco) {
             return true;
         }
+        if (temporal && !respaldo) {
+            return false;
+        }
         std::string datos(cantidad, '\0');
         disco.clear();
         disco.seekg(posicion);
         if (!disco.read(datos.data(), static_cast<std::streamsize>(cantidad))) {
             return false;
         }
-        cambios.push_back({posicion, std::move(datos)});
+        if (temporal) {
+            const long posicionRespaldo = std::ftell(respaldo);
+            if (posicionRespaldo < 0 || std::fwrite(datos.data(), 1, cantidad, respaldo) != cantidad) {
+                return false;
+            }
+            cambios.push_back({posicion, {}, cantidad, posicionRespaldo});
+        } else {
+            cambios.push_back({posicion, std::move(datos), cantidad, 0});
+        }
         return true;
     }
     bool confirmar() {
@@ -116,11 +150,16 @@ private:
     struct Cambio {
         std::streamoff posicion;
         std::string datos;
+        std::size_t cantidad;
+        long posicionRespaldo;
     };
     std::fstream& disco;
     TransaccionDisco* anterior;
     std::vector<Cambio> cambios;
     bool confirmada{};
+    bool temporal;
+    std::FILE* respaldo;
+    std::string ruta;
 };
 
 bool writeBytes(
@@ -1729,6 +1768,92 @@ FilesystemResult FilesystemManager::executeChown(
     }
     return {true, "CHOWN: propietario actualizado a " + usuario + " en "
         + std::to_string(cambiados) + " archivos o carpetas"};
+}
+
+ResultadoPerdida FilesystemManager::executeLoss(
+    const commands::Command& command,
+    const MountManager& mountManager
+) const {
+    const auto error = [](const std::string& mensaje) {
+        ResultadoPerdida resultado;
+        resultado.message = "LOSS: " + mensaje;
+        return resultado;
+    };
+    if (command.name != "loss") {
+        return error("el comando recibido no es válido");
+    }
+    std::string id;
+    for (const auto& parametro : command.parameters) {
+        if (parametro.name != "id") {
+            return error("el parámetro -" + parametro.name + " no es reconocido");
+        }
+        if (!parametro.value) {
+            return error("el parámetro -id requiere un valor");
+        }
+        id = *parametro.value;
+    }
+    if (id.empty()) {
+        return error("falta el parámetro obligatorio -id");
+    }
+    const auto montada = mountManager.findById(id);
+    if (!montada) {
+        return error("no existe una partición montada con el id indicado");
+    }
+    const auto superbloque = readSuperblock(*montada);
+    if (!superbloque || superbloque->s_filesystem_type != 3) {
+        return error("la simulación requiere una partición EXT3 con superbloque válido");
+    }
+    std::fstream disco(montada->path, std::ios::binary | std::ios::in | std::ios::out);
+    MutableFilesystem estado;
+    if (!disco || !loadMutableFilesystem(disco, *superbloque, estado)) {
+        return error("no fue posible leer los bitmaps; la partición puede estar dañada o haber sufrido LOSS");
+    }
+    ResultadoPerdida resultado;
+    resultado.id = montada->id;
+    resultado.antes.inodos.assign(estado.inodeBitmap.begin(), estado.inodeBitmap.end());
+    resultado.antes.bloques.assign(estado.blockBitmap.begin(), estado.blockBitmap.end());
+    resultado.despues.inodos.assign(estado.inodeBitmap.size(), '\0');
+    resultado.despues.bloques.assign(estado.blockBitmap.size(), '\0');
+    TransaccionDisco transaccion(disco, montada->path);
+    const std::array<char, 4096> ceros{};
+    const std::streamoff fin = static_cast<std::streamoff>(superbloque->s_block_start)
+        + static_cast<std::streamoff>(superbloque->s_blocks_count) * sizeof(FileBlock);
+    for (std::streamoff posicion = superbloque->s_bm_inode_start; posicion < fin;) {
+        const auto cantidad = static_cast<std::size_t>(std::min<std::streamoff>(ceros.size(), fin - posicion));
+        if (!writeBytes(disco, posicion, ceros.data(), cantidad)) {
+            return error("no fue posible limpiar las regiones del sistema de archivos");
+        }
+        posicion += static_cast<std::streamoff>(cantidad);
+    }
+    if (!transaccion.confirmar()) {
+        return error("no fue posible finalizar la simulación");
+    }
+    const auto mostrarBitmap = [](std::ostringstream& salida, const std::string& nombre,
+        const std::string& datos) {
+        salida << '\n' << nombre << " (" << datos.size() << " entradas):";
+        for (std::size_t indice = 0; indice < datos.size(); ++indice) {
+            if (indice % 64 == 0) {
+                salida << '\n' << indice << ": ";
+            }
+            if (datos[indice] == '\0') {
+                salida << "\\0 ";
+            } else {
+                salida << datos[indice] << ' ';
+            }
+        }
+    };
+    std::ostringstream salida;
+    salida << "LOSS: pérdida simulada en la partición " << montada->id
+        << "; superbloque y journal conservados\n"
+        << "Leyenda: 1 = ocupado, 0 = libre, \\0 = byte NUL borrado\nBITMAPS ANTES";
+    mostrarBitmap(salida, "Inodos", resultado.antes.inodos);
+    mostrarBitmap(salida, "Bloques", resultado.antes.bloques);
+    salida << "\nBITMAPS DESPUÉS";
+    mostrarBitmap(salida, "Inodos", resultado.despues.inodos);
+    mostrarBitmap(salida, "Bloques", resultado.despues.bloques);
+    resultado.success = true;
+    resultado.message = salida.str();
+    return resultado;
 }
 
 FilesystemResult FilesystemManager::executeMkfs(

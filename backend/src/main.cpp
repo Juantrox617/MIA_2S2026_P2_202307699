@@ -3,11 +3,58 @@
 
 #include "commands/command_executor.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
+#include <iomanip>
 #include <iostream>
+#include <optional>
+#include <sstream>
 #include <string>
+
+namespace {
+
+std::optional<std::string> identificadorConsulta(const crow::request& solicitud) {
+    const auto claves = solicitud.url_params.keys();
+    if (claves.size() != 1 || claves.front() != "id"
+        || solicitud.url_params.get_list("id", false).size() != 1) {
+        return std::nullopt;
+    }
+    const char* id = solicitud.url_params.get("id");
+    if (!id || !*id) {
+        return std::nullopt;
+    }
+    return std::string(id);
+}
+
+std::string fechaUtc(float valor) {
+    const auto fecha = static_cast<std::time_t>(valor);
+    std::tm calendario{};
+    if (!gmtime_r(&fecha, &calendario)) {
+        return "";
+    }
+    std::ostringstream salida;
+    salida << std::put_time(&calendario, "%Y-%m-%dT%H:%M:%SZ");
+    return salida.str();
+}
+
+std::string campoJournal(const char* datos, std::size_t longitud) {
+    return {datos, std::find(datos, datos + longitud, '\0')};
+}
+
+crow::json::wvalue bitmapJson(const std::string& datos) {
+    crow::json::wvalue respuesta;
+    respuesta["data"] = datos;
+    respuesta["total"] = static_cast<int>(datos.size());
+    respuesta["used"] = static_cast<int>(std::count(datos.begin(), datos.end(), '1'));
+    respuesta["free"] = static_cast<int>(std::count(datos.begin(), datos.end(), '0'));
+    respuesta["nul"] = static_cast<int>(std::count(datos.begin(), datos.end(), '\0'));
+    return respuesta;
+}
+
+}
 
 int main() {
     int puerto = 18080;
@@ -49,6 +96,62 @@ int main() {
         response["status"] = "ok";
         response["service"] = "extreamfs-backend";
         return response;
+    });
+
+    CROW_ROUTE(app, "/api/journaling")([&executor](const crow::request& solicitud) {
+        crow::json::wvalue respuesta;
+        const auto id = identificadorConsulta(solicitud);
+        if (!id) {
+            respuesta["success"] = false;
+            respuesta["message"] = "JOURNALING: indica un único parámetro id no vacío";
+            return crow::response(crow::status::BAD_REQUEST, respuesta);
+        }
+        const auto lectura = executor.consultarJournal(*id);
+        respuesta["success"] = lectura.success;
+        respuesta["message"] = lectura.message;
+        if (!lectura.success) {
+            return crow::response(crow::status::BAD_REQUEST, respuesta);
+        }
+        respuesta["id"] = *id;
+        respuesta["count"] = static_cast<int>(lectura.registros.size());
+        respuesta["capacity"] = capacidadJournal;
+        respuesta["timezone"] = "UTC";
+        crow::json::wvalue::list registros;
+        for (const auto& entrada : lectura.registros) {
+            const auto& contenido = entrada.j_content;
+            crow::json::wvalue registro;
+            registro["number"] = entrada.j_count;
+            registro["operation"] = campoJournal(contenido.i_operation, sizeof(contenido.i_operation));
+            registro["path"] = campoJournal(contenido.i_path, sizeof(contenido.i_path));
+            registro["content"] = campoJournal(contenido.i_content, sizeof(contenido.i_content));
+            registro["timestamp"] = static_cast<double>(contenido.i_date);
+            registro["date"] = fechaUtc(contenido.i_date);
+            registros.push_back(std::move(registro));
+        }
+        respuesta["records"] = std::move(registros);
+        return crow::response(crow::status::OK, respuesta);
+    });
+
+    CROW_ROUTE(app, "/api/loss-report")([&executor](const crow::request& solicitud) {
+        crow::json::wvalue respuesta;
+        const auto id = identificadorConsulta(solicitud);
+        if (!id) {
+            respuesta["success"] = false;
+            respuesta["message"] = "LOSS: indica un único parámetro id no vacío";
+            return crow::response(crow::status::BAD_REQUEST, respuesta);
+        }
+        const auto reporte = executor.consultarPerdida(*id);
+        respuesta["success"] = reporte.success;
+        if (!reporte.success) {
+            respuesta["message"] = reporte.message;
+            return crow::response(crow::status::BAD_REQUEST, respuesta);
+        }
+        respuesta["id"] = reporte.id;
+        respuesta["before"]["inodes"] = bitmapJson(reporte.antes.inodos);
+        respuesta["before"]["blocks"] = bitmapJson(reporte.antes.bloques);
+        respuesta["after"]["inodes"] = bitmapJson(reporte.despues.inodos);
+        respuesta["after"]["blocks"] = bitmapJson(reporte.despues.bloques);
+        return crow::response(crow::status::OK, respuesta);
     });
 
     CROW_ROUTE(app, "/api/commands")

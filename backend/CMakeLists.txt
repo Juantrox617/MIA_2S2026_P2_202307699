@@ -201,6 +201,38 @@ endif()
 
 include(CTest)
 
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_perdida.py")
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME api_perdida_journal
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_perdida.py" "$<TARGET_FILE:extreamfs_backend>"
+    )
+    set_tests_properties(api_perdida_journal PROPERTIES TIMEOUT 60)
+  endif()
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_perdida_journal.cpp")
+  add_executable(
+    prueba_perdida_journal
+    tests/prueba_perdida_journal.cpp
+  )
+  target_link_libraries(
+    prueba_perdida_journal
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_perdida_journal
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME perdida_journal
+    COMMAND prueba_perdida_journal
+  )
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_busqueda_propietarios.cpp")
   add_executable(
     prueba_busqueda_propietarios

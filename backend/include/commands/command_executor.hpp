@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace commands {
 
@@ -23,6 +24,8 @@ struct ExecutionResult {
 class CommandExecutor {
 public:
     ExecutionResult executeScript(std::string_view script, bool confirmDeletions = false);
+    LecturaJournal consultarJournal(const std::string& id);
+    ResultadoPerdida consultarPerdida(const std::string& id);
 
 private:
     FilesystemResult ejecutarConJournal(
@@ -37,6 +40,7 @@ private:
     ReportManager reportManager_;
     UserManager userManager_;
     AdministradorJournal administradorJournal_;
+    std::unordered_map<std::string, ResultadoPerdida> reportesPerdida_;
     std::mutex executionMutex_;
 };
 
