@@ -54,6 +54,25 @@ crow::json::wvalue bitmapJson(const std::string& datos) {
     return respuesta;
 }
 
+crow::response respuestaSesion(const commands::ResultadoSesion& resultado, crow::status estado) {
+    crow::json::wvalue respuesta;
+    respuesta["success"] = resultado.success;
+    respuesta["message"] = resultado.message;
+    respuesta["authenticated"] = resultado.sesion.has_value();
+    respuesta["session"] = nullptr;
+    if (resultado.sesion) {
+        const auto& sesion = *resultado.sesion;
+        respuesta["session"]["uid"] = sesion.uid;
+        respuesta["session"]["gid"] = sesion.gid;
+        respuesta["session"]["user"] = sesion.user;
+        respuesta["session"]["group"] = sesion.group;
+        respuesta["session"]["mount_id"] = sesion.mountId;
+    }
+    crow::response respuestaHttp(estado, respuesta);
+    respuestaHttp.set_header("Cache-Control", "no-store");
+    return respuestaHttp;
+}
+
 }
 
 int main() {
@@ -97,6 +116,65 @@ int main() {
         response["service"] = "extreamfs-backend";
         return response;
     });
+
+    CROW_ROUTE(app, "/api/session")([&executor](const crow::request& solicitud) {
+        if (!solicitud.url_params.keys().empty()) {
+            return respuestaSesion({false, "SESSION: esta consulta no acepta parámetros",
+                executor.consultarSesion()}, crow::status::BAD_REQUEST);
+        }
+        return respuestaSesion({true, "", executor.consultarSesion()}, crow::status::OK);
+    });
+
+    CROW_ROUTE(app, "/api/login")
+        .methods(crow::HTTPMethod::POST)([&executor](const crow::request& solicitud) {
+            const auto error = [&](const std::string& mensaje) {
+                return respuestaSesion({false, "LOGIN: " + mensaje, executor.consultarSesion()},
+                    crow::status::BAD_REQUEST);
+            };
+            if (!solicitud.url_params.keys().empty()) {
+                return error("envía las credenciales únicamente en el cuerpo JSON");
+            }
+            const auto cuerpo = crow::json::load(solicitud.body);
+            if (!cuerpo || cuerpo.t() != crow::json::type::Object || cuerpo.size() != 3) {
+                return error("se requiere un objeto JSON con user, pass e id");
+            }
+            for (const char* campo : {"user", "pass", "id"}) {
+                if (!cuerpo.has(campo) || cuerpo[campo].t() != crow::json::type::String) {
+                    return error("user, pass e id deben ser cadenas de texto");
+                }
+                const std::string valor = cuerpo[campo].s();
+                if (valor.find_first_not_of(" \t\r\n") == std::string::npos
+                    || valor.find('\0') != std::string::npos) {
+                    return error("user, pass e id no pueden estar vacíos ni contener bytes NUL");
+                }
+            }
+            const auto resultado = executor.iniciarSesion(
+                cuerpo["user"].s(), cuerpo["pass"].s(), cuerpo["id"].s()
+            );
+            const auto estado = resultado.success ? crow::status::OK
+                : resultado.sesion ? crow::status::CONFLICT : crow::status::UNAUTHORIZED;
+            return respuestaSesion(resultado, estado);
+        });
+
+    CROW_ROUTE(app, "/api/logout")
+        .methods(crow::HTTPMethod::POST)([&executor](const crow::request& solicitud) {
+            const auto error = [&] {
+                return respuestaSesion({false, "LOGOUT: esta operación no acepta parámetros",
+                    executor.consultarSesion()}, crow::status::BAD_REQUEST);
+            };
+            if (!solicitud.url_params.keys().empty()) {
+                return error();
+            }
+            if (solicitud.body.find_first_not_of(" \t\r\n") != std::string::npos) {
+                const auto cuerpo = crow::json::load(solicitud.body);
+                if (!cuerpo || cuerpo.t() != crow::json::type::Object || cuerpo.size() != 0) {
+                    return error();
+                }
+            }
+            const auto resultado = executor.cerrarSesion();
+            return respuestaSesion(resultado,
+                resultado.success ? crow::status::OK : crow::status::CONFLICT);
+        });
 
     CROW_ROUTE(app, "/api/journaling")([&executor](const crow::request& solicitud) {
         crow::json::wvalue respuesta;

@@ -201,6 +201,38 @@ endif()
 
 include(CTest)
 
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_sesion.py")
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME api_sesion
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_sesion.py" "$<TARGET_FILE:extreamfs_backend>"
+    )
+    set_tests_properties(api_sesion PROPERTIES TIMEOUT 60)
+  endif()
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_sesion_compartida.cpp")
+  add_executable(
+    prueba_sesion_compartida
+    tests/prueba_sesion_compartida.cpp
+  )
+  target_link_libraries(
+    prueba_sesion_compartida
+    PRIVATE extreamfs_commands
+  )
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(
+      prueba_sesion_compartida
+      PRIVATE -Wall -Wextra -Wpedantic
+    )
+  endif()
+  add_test(
+    NAME sesion_compartida
+    COMMAND prueba_sesion_compartida
+  )
+endif()
+
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_perdida.py")
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)

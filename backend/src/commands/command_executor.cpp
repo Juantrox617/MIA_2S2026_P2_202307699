@@ -6,6 +6,32 @@
 
 namespace commands {
 
+std::optional<SessionInfo> CommandExecutor::consultarSesion() {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    return userManager_.activeSession();
+}
+
+ResultadoSesion CommandExecutor::iniciarSesion(
+    const std::string& usuario,
+    const std::string& clave,
+    const std::string& id
+) {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    Command comando;
+    comando.name = "login";
+    comando.parameters = {{"user", usuario}, {"pass", clave}, {"id", id}};
+    const auto resultado = userManager_.execute(comando, mountManager_, filesystemManager_);
+    return {resultado.success, resultado.message, userManager_.activeSession()};
+}
+
+ResultadoSesion CommandExecutor::cerrarSesion() {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    Command comando;
+    comando.name = "logout";
+    const auto resultado = userManager_.execute(comando, mountManager_, filesystemManager_);
+    return {resultado.success, resultado.message, userManager_.activeSession()};
+}
+
 LecturaJournal CommandExecutor::consultarJournal(const std::string& id) {
     const std::lock_guard<std::mutex> lock(executionMutex_);
     if (id.empty()) {
@@ -225,6 +251,16 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                             const auto particion = mountManager_.findById(*parametro.value);
                             if (particion) {
                                 reportesPerdida_.erase(particion->id);
+                                const auto sesion = userManager_.activeSession();
+                                if (sesion && commands::lower(sesion->mountId)
+                                    == commands::lower(particion->id)) {
+                                    Command logout;
+                                    logout.name = "logout";
+                                    const auto cerrado = userManager_.execute(
+                                        logout, mountManager_, filesystemManager_
+                                    );
+                                    output << '\n' << cerrado.message;
+                                }
                             }
                         }
                     }

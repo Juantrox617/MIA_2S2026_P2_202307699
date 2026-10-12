@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -21,11 +22,21 @@ struct ExecutionResult {
     bool requiresConfirmation{};
 };
 
+struct ResultadoSesion {
+    bool success{};
+    std::string message;
+    std::optional<SessionInfo> sesion;
+};
+
 class CommandExecutor {
 public:
     ExecutionResult executeScript(std::string_view script, bool confirmDeletions = false);
     LecturaJournal consultarJournal(const std::string& id);
     ResultadoPerdida consultarPerdida(const std::string& id);
+    std::optional<SessionInfo> consultarSesion();
+    ResultadoSesion iniciarSesion(const std::string& usuario, const std::string& clave,
+        const std::string& id);
+    ResultadoSesion cerrarSesion();
 
 private:
     FilesystemResult ejecutarConJournal(
