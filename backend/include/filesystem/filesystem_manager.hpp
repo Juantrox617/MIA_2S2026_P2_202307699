@@ -3,6 +3,7 @@
 #include "auth/session.hpp"
 #include "commands/command_parser.hpp"
 #include "disk/disk_structures.hpp"
+#include "explorer/estructuras_explorador.hpp"
 #include "mount/mount_manager.hpp"
 
 #include <optional>
@@ -36,6 +37,8 @@ struct ResultadoPerdida {
 
 class FilesystemManager {
 public:
+    ResultadoExplorador explorar(const MountedPartition& particion, const SessionInfo& sesion,
+        const std::string& ruta) const;
     ResultadoPerdida executeLoss(
         const commands::Command& command,
         const MountManager& mountManager

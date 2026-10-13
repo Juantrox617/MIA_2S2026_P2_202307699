@@ -53,6 +53,7 @@ add_library(
   include/disk/inicializador_disco.cpp
   src/disk/disk_manager.cpp
   src/disk/administrador_particiones.cpp
+  src/disk/catalogo_discos.cpp
 )
 
 target_include_directories(
@@ -130,6 +131,7 @@ target_link_libraries(
 add_library(
   extreamfs_commands
   src/commands/command_executor.cpp
+  src/explorer/explorador_discos.cpp
 )
 
 target_include_directories(
@@ -200,6 +202,26 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 include(CTest)
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_explorador.py")
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME api_explorador
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_explorador.py" "$<TARGET_FILE:extreamfs_backend>"
+    )
+    set_tests_properties(api_explorador PROPERTIES TIMEOUT 60)
+  endif()
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_explorador.cpp")
+  add_executable(prueba_explorador tests/prueba_explorador.cpp)
+  target_link_libraries(prueba_explorador PRIVATE extreamfs_commands)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(prueba_explorador PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME explorador COMMAND prueba_explorador)
+endif()
 
 if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/prueba_api_sesion.py")
   find_package(Python3 QUIET COMPONENTS Interpreter)

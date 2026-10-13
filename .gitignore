@@ -5,6 +5,8 @@ frontend/node_modules/
 frontend/dist/
 *.mia
 reports/
+**/data/discos_registrados.txt
+**/data/discos_registrados.txt.tmp
 .vscode/
 .idea/
 .DS_Store

@@ -1,10 +1,80 @@
 #include "commands/command_executor.hpp"
 
 #include "commands/command_parser.hpp"
+#include "explorer/explorador_discos.hpp"
 
 #include <sstream>
+#include <utility>
 
 namespace commands {
+
+CommandExecutor::CommandExecutor(std::string archivoCatalogo)
+    : catalogoDisc_(std::move(archivoCatalogo)) {}
+
+std::vector<MountedPartition> CommandExecutor::consultarMontajes() {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    return mountManager_.listarMontajes();
+}
+
+ResultadoDiscos CommandExecutor::consultarDiscos() {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    ResultadoDiscos resultado;
+    if (!userManager_.activeSession()) {
+        resultado.error = ErrorExplorador::SinSesion;
+        resultado.message = "EXPLORER: debe iniciar sesión para consultar los discos";
+        return resultado;
+    }
+    const ExploradorDiscos explorador;
+    for (const auto& ruta : catalogoDisc_.rutas()) {
+        resultado.discos.push_back(explorador.consultar(ruta, mountManager_.listarMontajes(),
+            userManager_.activeSession()));
+    }
+    resultado.success = true;
+    return resultado;
+}
+
+ResultadoDiscos CommandExecutor::consultarParticiones(const std::string& ruta) {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    ResultadoDiscos resultado;
+    if (!userManager_.activeSession()) {
+        resultado.error = ErrorExplorador::SinSesion;
+        resultado.message = "EXPLORER: debe iniciar sesión para consultar las particiones";
+        return resultado;
+    }
+    if (ruta.empty() || ruta.find('\0') != std::string::npos || !catalogoDisc_.contiene(ruta)) {
+        resultado.error = ErrorExplorador::NoEncontrado;
+        resultado.message = "EXPLORER: el disco no pertenece al catálogo del proyecto";
+        return resultado;
+    }
+    auto disco = ExploradorDiscos{}.consultar(ruta, mountManager_.listarMontajes(), userManager_.activeSession());
+    if (!disco.disponible) {
+        resultado.error = ErrorExplorador::Invalido;
+        resultado.message = disco.message;
+        return resultado;
+    }
+    resultado.discos.push_back(std::move(disco));
+    resultado.success = true;
+    return resultado;
+}
+
+ResultadoExplorador CommandExecutor::explorar(const std::string& id, const std::string& ruta) {
+    const std::lock_guard<std::mutex> lock(executionMutex_);
+    const auto& sesion = userManager_.activeSession();
+    if (!sesion) {
+        ResultadoExplorador resultado;
+        resultado.error = ErrorExplorador::SinSesion;
+        resultado.message = "EXPLORER: debe iniciar sesión para explorar archivos";
+        return resultado;
+    }
+    const auto particion = mountManager_.findById(id);
+    if (!particion) {
+        ResultadoExplorador resultado;
+        resultado.error = ErrorExplorador::NoEncontrado;
+        resultado.message = "EXPLORER: no existe una partición montada con el id indicado";
+        return resultado;
+    }
+    return filesystemManager_.explorar(*particion, *sesion, ruta);
+}
 
 std::optional<SessionInfo> CommandExecutor::consultarSesion() {
     const std::lock_guard<std::mutex> lock(executionMutex_);
@@ -186,10 +256,24 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                 const DiskResult result = diskManager_.executeMkdisk(line.command);
                 output << result.message;
                 success = result.success && success;
+                if (result.success) {
+                    for (const auto& parametro : line.command.parameters) {
+                        if (parametro.name == "path" && parametro.value && !catalogoDisc_.registrar(*parametro.value)) {
+                            output << "\nCATALOGO: el disco se creó, pero no se pudo guardar su ruta";
+                        }
+                    }
+                }
             } else if (line.command.name == "rmdisk") {
                 const DiskResult result = diskManager_.executeRmdisk(line.command);
                 output << result.message;
                 success = result.success && success;
+                if (result.success) {
+                    for (const auto& parametro : line.command.parameters) {
+                        if (parametro.name == "path" && parametro.value && !catalogoDisc_.eliminar(*parametro.value)) {
+                            output << "\nCATALOGO: el disco se eliminó, pero no se pudo actualizar su registro";
+                        }
+                    }
+                }
             } else if (line.command.name == "fdisk") {
                 std::string path;
                 std::string name;
@@ -207,10 +291,20 @@ ExecutionResult CommandExecutor::executeScript(std::string_view script, bool con
                 );
                 output << result.message;
                 success = result.success && success;
+                if (result.success && !catalogoDisc_.registrar(path)) {
+                    output << "\nCATALOGO: la partición se actualizó, pero no se pudo guardar la ruta del disco";
+                }
             } else if (line.command.name == "mount") {
                 const MountResult result = mountManager_.executeMount(line.command);
                 output << result.message;
                 success = result.success && success;
+                if (result.success) {
+                    for (const auto& parametro : line.command.parameters) {
+                        if (parametro.name == "path" && parametro.value && !catalogoDisc_.registrar(*parametro.value)) {
+                            output << "\nCATALOGO: el disco se montó, pero no se pudo guardar su ruta";
+                        }
+                    }
+                }
             } else if (line.command.name == "unmount") {
                 const auto session = userManager_.activeSession();
                 std::string id;

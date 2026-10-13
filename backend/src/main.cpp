@@ -10,9 +10,12 @@
 #include <ctime>
 #include <iomanip>
 #include <iostream>
+#include <initializer_list>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -29,8 +32,7 @@ std::optional<std::string> identificadorConsulta(const crow::request& solicitud)
     return std::string(id);
 }
 
-std::string fechaUtc(float valor) {
-    const auto fecha = static_cast<std::time_t>(valor);
+std::string fechaUtc(std::time_t fecha) {
     std::tm calendario{};
     if (!gmtime_r(&fecha, &calendario)) {
         return "";
@@ -73,6 +75,89 @@ crow::response respuestaSesion(const commands::ResultadoSesion& resultado, crow:
     return respuestaHttp;
 }
 
+std::optional<std::vector<std::string>> consultaExplorador(const crow::request& solicitud,
+    std::initializer_list<const char*> campos) {
+    if (solicitud.raw_url.find("%00") != std::string::npos
+        || solicitud.url_params.keys().size() != campos.size()) {
+        return std::nullopt;
+    }
+    std::vector<std::string> valores;
+    for (const char* campo : campos) {
+        const char* valor = solicitud.url_params.get(campo);
+        if (!valor || !*valor || solicitud.url_params.get_list(campo, false).size() != 1) {
+            return std::nullopt;
+        }
+        valores.emplace_back(valor);
+    }
+    return valores;
+}
+
+crow::response respuestaExplorador(crow::json::wvalue& respuesta, ErrorExplorador error) {
+    const auto estado = error == ErrorExplorador::SinSesion ? crow::status::UNAUTHORIZED
+        : error == ErrorExplorador::Prohibido ? crow::status::FORBIDDEN
+        : error == ErrorExplorador::NoEncontrado ? crow::status::NOT_FOUND
+        : error == ErrorExplorador::Invalido ? crow::status::BAD_REQUEST : crow::status::OK;
+    crow::response resultado(estado, respuesta);
+    resultado.set_header("Cache-Control", "no-store");
+    return resultado;
+}
+
+std::string nombreAjuste(char ajuste) {
+    return ajuste == 'F' ? "FF" : ajuste == 'B' ? "BF" : ajuste == 'W' ? "WF" : "";
+}
+
+crow::json::wvalue entradaJson(const EntradaExplorador& entrada) {
+    const auto& inodo = entrada.inodo;
+    crow::json::wvalue resultado;
+    resultado["name"] = entrada.nombre;
+    resultado["path"] = entrada.ruta;
+    resultado["inode"] = entrada.indice;
+    resultado["type"] = inodo.i_type == '0' ? "directory" : "file";
+    resultado["size_bytes"] = inodo.i_s;
+    resultado["uid"] = inodo.i_uid;
+    resultado["gid"] = inodo.i_gid;
+    resultado["permissions"] = std::string(inodo.i_perm, sizeof(inodo.i_perm));
+    resultado["readable"] = entrada.legible;
+    resultado["created_at"] = fechaUtc(inodo.i_ctime);
+    resultado["modified_at"] = fechaUtc(inodo.i_mtime);
+    resultado["accessed_at"] = fechaUtc(inodo.i_atime);
+    return resultado;
+}
+
+crow::json::wvalue discoJson(const DiscoExplorador& disco) {
+    crow::json::wvalue resultado;
+    resultado["path"] = disco.ruta;
+    resultado["name"] = disco.nombre;
+    resultado["available"] = disco.disponible;
+    resultado["message"] = disco.message;
+    resultado["size_bytes"] = disco.tamano;
+    resultado["fit"] = nombreAjuste(disco.ajuste);
+    resultado["signature"] = disco.firma;
+    resultado["created_at"] = fechaUtc(disco.fecha);
+    int montadas = 0;
+    crow::json::wvalue::list particiones;
+    for (const auto& particion : disco.particiones) {
+        crow::json::wvalue valor;
+        valor["name"] = particion.nombre;
+        valor["parent"] = particion.padre;
+        valor["id"] = particion.id;
+        valor["start"] = particion.inicio;
+        valor["size_bytes"] = particion.tamano;
+        valor["type"] = std::string(1, particion.tipo);
+        valor["fit"] = nombreAjuste(particion.ajuste);
+        valor["mounted"] = particion.montada;
+        valor["status"] = particion.montada ? "mounted" : "unmounted";
+        valor["can_explore"] = particion.navegable;
+        valor["filesystem"] = particion.tipoSistema == 3 ? "EXT3"
+            : particion.tipoSistema == 2 ? "EXT2" : "";
+        montadas += particion.montada ? 1 : 0;
+        particiones.push_back(std::move(valor));
+    }
+    resultado["mounted_partitions"] = montadas;
+    resultado["partitions"] = std::move(particiones);
+    return resultado;
+}
+
 }
 
 int main() {
@@ -93,7 +178,7 @@ int main() {
     }
 
     crow::App<crow::CORSHandler> app;
-    commands::CommandExecutor executor;
+    commands::CommandExecutor executor("data/discos_registrados.txt");
 
     const char* origenConfigurado = std::getenv("FRONTEND_ORIGIN");
     const std::string origenFrontend = origenConfigurado && *origenConfigurado
@@ -115,6 +200,96 @@ int main() {
         response["status"] = "ok";
         response["service"] = "extreamfs-backend";
         return response;
+    });
+
+    CROW_ROUTE(app, "/api/mounts")([&executor](const crow::request& solicitud) {
+        crow::json::wvalue respuesta;
+        if (!solicitud.url_params.keys().empty()) {
+            respuesta["success"] = false;
+            respuesta["message"] = "EXPLORER: la consulta de montajes no acepta parámetros";
+            return respuestaExplorador(respuesta, ErrorExplorador::Invalido);
+        }
+        crow::json::wvalue::list montajes;
+        for (const auto& montaje : executor.consultarMontajes()) {
+            crow::json::wvalue valor;
+            valor["id"] = montaje.id;
+            valor["name"] = montaje.name;
+            valor["disk"] = montaje.path;
+            valor["size_bytes"] = montaje.size;
+            valor["type"] = std::string(1, montaje.type);
+            montajes.push_back(std::move(valor));
+        }
+        respuesta["success"] = true;
+        respuesta["count"] = static_cast<int>(montajes.size());
+        respuesta["mounts"] = std::move(montajes);
+        return respuestaExplorador(respuesta, ErrorExplorador::Ninguno);
+    });
+
+    CROW_ROUTE(app, "/api/disks")([&executor](const crow::request& solicitud) {
+        crow::json::wvalue respuesta;
+        if (!solicitud.url_params.keys().empty()) {
+            respuesta["success"] = false;
+            respuesta["message"] = "EXPLORER: la consulta de discos no acepta parámetros";
+            return respuestaExplorador(respuesta, ErrorExplorador::Invalido);
+        }
+        const auto consulta = executor.consultarDiscos();
+        respuesta["success"] = consulta.success;
+        respuesta["message"] = consulta.message;
+        if (consulta.success) {
+            crow::json::wvalue::list discos;
+            for (const auto& disco : consulta.discos) {
+                discos.push_back(discoJson(disco));
+            }
+            respuesta["count"] = static_cast<int>(discos.size());
+            respuesta["disks"] = std::move(discos);
+        }
+        return respuestaExplorador(respuesta, consulta.error);
+    });
+
+    CROW_ROUTE(app, "/api/partitions")([&executor](const crow::request& solicitud) {
+        crow::json::wvalue respuesta;
+        const auto campos = consultaExplorador(solicitud, {"disk"});
+        if (!campos) {
+            respuesta["success"] = false;
+            respuesta["message"] = "EXPLORER: indica un único parámetro disk no vacío";
+            return respuestaExplorador(respuesta, ErrorExplorador::Invalido);
+        }
+        const auto consulta = executor.consultarParticiones((*campos)[0]);
+        respuesta["success"] = consulta.success;
+        respuesta["message"] = consulta.message;
+        if (consulta.success) {
+            respuesta["disk"] = discoJson(consulta.discos.front());
+        }
+        return respuestaExplorador(respuesta, consulta.error);
+    });
+
+    CROW_ROUTE(app, "/api/explorer")([&executor](const crow::request& solicitud) {
+        crow::json::wvalue respuesta;
+        const auto campos = consultaExplorador(solicitud, {"id", "path"});
+        if (!campos) {
+            respuesta["success"] = false;
+            respuesta["message"] = "EXPLORER: indica una sola vez los parámetros id y path";
+            return respuestaExplorador(respuesta, ErrorExplorador::Invalido);
+        }
+        const auto consulta = executor.explorar((*campos)[0], (*campos)[1]);
+        respuesta["success"] = consulta.success;
+        respuesta["message"] = consulta.message;
+        if (consulta.success) {
+            respuesta["id"] = consulta.id;
+            respuesta["filesystem"] = consulta.tipoSistema == 3 ? "EXT3" : "EXT2";
+            respuesta["entry"] = entradaJson(consulta.entrada);
+            if (consulta.entrada.inodo.i_type == '0') {
+                crow::json::wvalue::list entradas;
+                for (const auto& entrada : consulta.entradas) {
+                    entradas.push_back(entradaJson(entrada));
+                }
+                respuesta["count"] = static_cast<int>(entradas.size());
+                respuesta["entries"] = std::move(entradas);
+            } else {
+                respuesta["content"] = consulta.contenido;
+            }
+        }
+        return respuestaExplorador(respuesta, consulta.error);
     });
 
     CROW_ROUTE(app, "/api/session")([&executor](const crow::request& solicitud) {

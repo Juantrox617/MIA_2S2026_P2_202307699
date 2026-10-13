@@ -210,6 +210,10 @@ MountResult MountManager::executeMounted(const commands::Command& command) const
     return {true, output.str()};
 }
 
+const std::vector<MountedPartition>& MountManager::listarMontajes() const {
+    return mountedPartitions_;
+}
+
 std::optional<MountedPartition> MountManager::findById(const std::string& id) const {
     const std::string normalized = commands::lower(id);
     const auto mounted = std::find_if(

@@ -1770,6 +1770,133 @@ FilesystemResult FilesystemManager::executeChown(
         + std::to_string(cambiados) + " archivos o carpetas"};
 }
 
+ResultadoExplorador FilesystemManager::explorar(const MountedPartition& particion,
+    const SessionInfo& sesion, const std::string& ruta) const {
+    const auto error = [](ErrorExplorador tipo, const std::string& mensaje) {
+        ResultadoExplorador resultado;
+        resultado.error = tipo;
+        resultado.message = "EXPLORER: " + mensaje;
+        return resultado;
+    };
+    if (commands::lower(particion.id) != commands::lower(sesion.mountId)) {
+        return error(ErrorExplorador::Prohibido, "debe iniciar sesión en la partición que desea explorar");
+    }
+    if (!rutaConsultaValida(ruta)) {
+        return error(ErrorExplorador::Invalido, "la ruta debe ser absoluta, sin . ni .. y con nombres de hasta 12 bytes");
+    }
+    const auto sb = readSuperblock(particion);
+    if (!sb) {
+        return error(ErrorExplorador::Invalido, "la partición no contiene EXT2 o EXT3 válido");
+    }
+    std::fstream disco(particion.path, std::ios::binary | std::ios::in);
+    MutableFilesystem estado;
+    if (!disco || !loadMutableFilesystem(disco, *sb, estado)) {
+        return error(ErrorExplorador::Invalido, "no fue posible leer los bitmaps; la partición puede haber sufrido LOSS");
+    }
+    int indice = 0;
+    Inode inodo{};
+    std::string normalizada = "/";
+    std::string nombre = "/";
+    std::set<int> antecesores;
+    const auto inodoValido = [&](int valor, Inode& objeto) {
+        return leerInodoAsignado(disco, estado, valor, objeto) && objeto.i_uid > 0 && objeto.i_gid > 0
+            && static_cast<std::size_t>(objeto.i_s) <= maximumFileSize
+            && std::all_of(std::begin(objeto.i_perm), std::end(objeto.i_perm), [](char permiso) {
+                return permiso >= '0' && permiso <= '7';
+            });
+    };
+    if (!inodoValido(indice, inodo) || inodo.i_type != '0') {
+        return error(ErrorExplorador::Invalido, "el inodo raíz es inválido");
+    }
+    for (const auto& componente : splitPath(ruta)) {
+        if (inodo.i_type != '0') {
+            return error(ErrorExplorador::NoEncontrado, "la ruta atraviesa un archivo, no una carpeta");
+        }
+        if (!canRead(inodo, sesion)) {
+            return error(ErrorExplorador::Prohibido, "no tiene permiso de lectura en una carpeta de la ruta");
+        }
+        antecesores.insert(indice);
+        std::set<int> bloques;
+        std::vector<int> datos;
+        std::vector<EntradaCarpeta> entradas;
+        if (!reunirBloques(disco, estado, inodo, bloques, datos)
+            || !leerEntradasCarpeta(disco, estado, datos, entradas)) {
+            return error(ErrorExplorador::Invalido, "la ruta contiene una carpeta dañada");
+        }
+        const auto entrada = std::find_if(entradas.begin(), entradas.end(), [&](const auto& valor) {
+            return fixedString(valor.contenido.b_name, sizeof(Content::b_name)) == componente;
+        });
+        if (entrada == entradas.end()) {
+            return error(ErrorExplorador::NoEncontrado, "la ruta indicada no existe");
+        }
+        indice = entrada->contenido.b_inodo;
+        if (antecesores.count(indice) || !inodoValido(indice, inodo)) {
+            return error(ErrorExplorador::Invalido, "la ruta contiene un inodo inválido o un ciclo");
+        }
+        nombre = componente;
+        normalizada += (normalizada == "/" ? "" : "/") + componente;
+    }
+    if (ruta.back() == '/' && inodo.i_type != '0') {
+        return error(ErrorExplorador::Invalido, "la ruta termina en / pero corresponde a un archivo");
+    }
+    if (!canRead(inodo, sesion)) {
+        return error(ErrorExplorador::Prohibido, "no tiene permiso de lectura sobre este archivo o carpeta");
+    }
+    std::set<int> bloques;
+    std::vector<int> datos;
+    if (!reunirBloques(disco, estado, inodo, bloques, datos)) {
+        return error(ErrorExplorador::Invalido, "el objeto contiene bloques inválidos");
+    }
+    ResultadoExplorador resultado;
+    resultado.id = particion.id;
+    resultado.tipoSistema = sb->s_filesystem_type;
+    resultado.entrada = {nombre, normalizada, indice, inodo, true};
+    if (inodo.i_type == '0') {
+        std::vector<EntradaCarpeta> entradas;
+        if (!leerEntradasCarpeta(disco, estado, datos, entradas)) {
+            return error(ErrorExplorador::Invalido, "la carpeta contiene entradas inválidas");
+        }
+        std::set<int> hijos;
+        for (const auto& entrada : entradas) {
+            const auto nombreHijo = fixedString(entrada.contenido.b_name, sizeof(Content::b_name));
+            if (nombreHijo == "." || nombreHijo == "..") {
+                continue;
+            }
+            const int hijo = entrada.contenido.b_inodo;
+            Inode objeto{};
+            if (hijo == indice || antecesores.count(hijo) || !hijos.insert(hijo).second
+                || !inodoValido(hijo, objeto)) {
+                return error(ErrorExplorador::Invalido, "la carpeta contiene una referencia inválida o repetida");
+            }
+            const auto rutaHijo = normalizada + (normalizada == "/" ? "" : "/") + nombreHijo;
+            resultado.entradas.push_back({nombreHijo, rutaHijo, hijo, objeto, canRead(objeto, sesion)});
+        }
+        std::sort(resultado.entradas.begin(), resultado.entradas.end(), [](const auto& izquierda, const auto& derecha) {
+            if (izquierda.inodo.i_type != derecha.inodo.i_type) {
+                return izquierda.inodo.i_type == '0';
+            }
+            return izquierda.nombre < derecha.nombre;
+        });
+    } else {
+        if (static_cast<std::size_t>(inodo.i_s) > maximumFileSize) {
+            return error(ErrorExplorador::Invalido, "el tamaño del archivo excede los apuntadores disponibles");
+        }
+        resultado.contenido.reserve(static_cast<std::size_t>(inodo.i_s));
+        std::size_t restante = static_cast<std::size_t>(inodo.i_s);
+        for (int bloque : datos) {
+            FileBlock contenido{};
+            if (!readObject(disco, blockPosition(*sb, bloque), contenido)) {
+                return error(ErrorExplorador::Invalido, "no fue posible leer el contenido del archivo");
+            }
+            const auto cantidad = std::min(restante, sizeof(contenido.b_content));
+            resultado.contenido.append(contenido.b_content, cantidad);
+            restante -= cantidad;
+        }
+    }
+    resultado.success = true;
+    return resultado;
+}
+
 ResultadoPerdida FilesystemManager::executeLoss(
     const commands::Command& command,
     const MountManager& mountManager

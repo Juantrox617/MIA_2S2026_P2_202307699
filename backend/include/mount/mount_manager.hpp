@@ -28,6 +28,7 @@ public:
     MountResult executeUnmount(const commands::Command& command);
     MountResult executeMounted(const commands::Command& command) const;
     std::optional<MountedPartition> findById(const std::string& id) const;
+    const std::vector<MountedPartition>& listarMontajes() const;
     bool isDiskMounted(const std::string& path) const;
     bool isPartitionMounted(const std::string& path, const std::string& name) const;
 
