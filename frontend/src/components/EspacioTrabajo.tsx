@@ -3,11 +3,13 @@ import type { ChangeEvent } from 'react'
 import { enviarJSON, solicitarAPI } from '../api/solicitudes'
 import { Icono } from './Icono'
 import { InicioSesion } from './InicioSesion'
+import { Explorador } from './Explorador'
+import { Registros } from './Registros'
 import { useSesion } from '../hooks/useSesion'
 import { urlBackend } from '../conexion_api'
 import type { Montaje, RespuestaComandos, RespuestaMontajes, RespuestaSesion } from '../tipos_api'
 
-type Vista = 'consola' | 'sesion'
+type Vista = 'consola' | 'sesion' | 'explorador' | 'registros'
 type Tema = 'claro' | 'oscuro'
 type EstadoSalida = 'espera' | 'ejecutando' | 'correcto' | 'error' | 'cancelado'
 
@@ -80,6 +82,7 @@ export default function EspacioTrabajo() {
       const respuesta = await enviarJSON<RespuestaSesion>('/api/login', { user: usuario, pass: clave, id })
       aplicar(respuesta)
       if (!respuesta.success) setErrorSesion(respuesta.message)
+      else setVista('explorador')
     } catch {
       setErrorSesion('No fue posible conectar con el backend. Intenta nuevamente.')
       await actualizar()
@@ -166,7 +169,7 @@ export default function EspacioTrabajo() {
     <aside className="sidebar glass-surface">
       <a className="brand" href="#" onClick={evento => { evento.preventDefault(); navegar('consola') }}>
         <span className="brand-mark"><Icono nombre="carpeta" tamano={23} /></span>
-        <span>Extream<span className="brand-light">FS</span><small>Tu sistema, en orden.</small></span>
+        <span>Extream<span className="brand-light">FS</span></span>
       </a>
       <p className="nav-label">ESPACIO DE TRABAJO</p>
       <nav className="navigation" aria-label="Navegación principal">
@@ -176,6 +179,12 @@ export default function EspacioTrabajo() {
         <button className={`nav-item ${vista === 'sesion' ? 'active' : ''}`}
           aria-current={vista === 'sesion' ? 'page' : undefined} onClick={() => navegar('sesion')}>
           <Icono nombre="usuario" /><span>Mi sesión</span><span className={`nav-dot ${sesion ? 'online' : ''}`} /></button>
+        <button className={`nav-item ${vista === 'explorador' ? 'active' : ''}`}
+          aria-current={vista === 'explorador' ? 'page' : undefined} onClick={() => navegar('explorador')}>
+          <Icono nombre="carpeta" /><span>Explorador</span></button>
+        <button className={`nav-item ${vista === 'registros' ? 'active' : ''}`}
+          aria-current={vista === 'registros' ? 'page' : undefined} onClick={() => navegar('registros')}>
+          <Icono nombre="historial" /><span>Registros</span></button>
       </nav>
       <div className="sidebar-detail"><span className="sidebar-divider" /><p>PROYECTO 2 · SECCIÓN B</p>
         <span>Manejo e Implementación<br />de Archivos</span></div>
@@ -193,20 +202,23 @@ export default function EspacioTrabajo() {
 
     <main className="main-content">
       <header className="topbar"><span className="breadcrumb">Tu espacio <span>/</span> <strong>
-        {vista === 'consola' ? 'Consola' : 'Mi sesión'}</strong></span>
+        {{ consola: 'Consola', sesion: 'Mi sesión', explorador: 'Explorador', registros: 'Registros' }[vista]}</strong></span>
         <div className="topbar-actions"><div className="theme-switch" role="group" aria-label="Tema de la interfaz">
           <button className={tema === 'claro' ? 'selected' : ''} onClick={() => setTema('claro')}
             aria-label="Tema claro" aria-pressed={tema === 'claro'} title="Tema claro"><Icono nombre="sol" tamano={17} /></button>
           <button className={tema === 'oscuro' ? 'selected' : ''} onClick={() => setTema('oscuro')}
             aria-label="Tema oscuro" aria-pressed={tema === 'oscuro'} title="Tema oscuro"><Icono nombre="luna" tamano={17} /></button></div>
+          {sesion && <button className="button button-quiet topbar-logout" disabled={ejecutando || enviandoSesion}
+            onClick={() => void cerrarSesion()} aria-label="Cerrar sesión" title="Cerrar sesión"><Icono nombre="salir" tamano={17} /></button>}
           <button className="session-pill" onClick={() => navegar('sesion')}>
             <span className={`tiny-dot ${sesion ? 'online' : ''}`} />{cargando ? 'Consultando…' : sesion?.user || 'Sin sesión'}</button></div>
       </header>
+      {errorSesion && vista !== 'sesion' && <p className="form-error" role="alert">{errorSesion}</p>}
 
       <div key={vista} className="page-transition">
         {vista === 'consola' && <>
-          <section className="page-intro"><div><p className="section-kicker">SIMPLE POR FUERA. POTENTE POR DENTRO.</p>
-            <h1>Tu espacio de trabajo<span className="accent-period">.</span></h1><p>Crea y organiza. Todo comienza con un comando.</p></div>
+          <section className="page-intro"><div>
+            <h1>Tu espacio de trabajo<span className="accent-period">.</span></h1></div>
             <div className="workspace-note"><span className="feature-icon"><Icono nombre="consola" /></span>
               <span>Consola de comandos<small>C++ · EXT2 / EXT3</small></span></div></section>
           <section className="workspace" aria-label="Consola de ExtreamFS">
@@ -225,7 +237,7 @@ export default function EspacioTrabajo() {
                   onScroll={evento => { if (lineasRef.current) lineasRef.current.scrollTop = evento.currentTarget.scrollTop }}
                   onKeyDown={evento => { if ((evento.ctrlKey || evento.metaKey) && evento.key === 'Enter') {
                     evento.preventDefault(); void ejecutarComandos()
-                  } }} readOnly={ejecutando} placeholder={'mounted\n\nmkdisk -size=10 -unit=M -path=/tmp/disco.mia'}
+                  } }} readOnly={ejecutando}
                   spellCheck={false} autoCapitalize="off" autoCorrect="off" wrap="off" aria-label="Comandos a ejecutar" />
               </div>
               <div className="panel-footer"><span>{numeroLineas} {numeroLineas === 1 ? 'línea' : 'líneas'}<i />Ctrl + Enter</span>
@@ -265,6 +277,14 @@ export default function EspacioTrabajo() {
               <button className="button button-danger" disabled={ejecutando || enviandoSesion} onClick={() => void cerrarSesion()}>
                 {enviandoSesion ? <span className="spinner" /> : <Icono nombre="salir" tamano={17} />}Cerrar sesión</button></div>
           </div></section>)}
+        {vista === 'explorador' && (sesion ? <Explorador
+          key={`${sesion.mount_id}:${sesion.uid}:${sesion.gid}:${sesion.user}`} sesion={sesion}
+          comprobarSesion={actualizar} /> : <section className="protected-view glass-panel">
+          <span className="large-icon"><Icono nombre="candado" tamano={26} /></span>
+          <h1>Explorador</h1><p>Inicia sesión en una partición para consultar sus archivos.</p>
+          <button className="button button-primary" onClick={() => navegar('sesion')}>Iniciar sesión<Icono nombre="flecha" /></button>
+        </section>)}
+        {vista === 'registros' && <Registros idSesion={sesion?.mount_id || ''} />}
       </div>
     </main>
   </div>

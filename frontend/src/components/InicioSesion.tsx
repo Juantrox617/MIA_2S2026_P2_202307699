@@ -32,9 +32,7 @@ export function InicioSesion({ montajes, cargando, enviando, conectado, error,
   return <div className="session-layout">
     <section className="session-intro">
       <span className="section-kicker">UN MISMO ESPACIO</span>
-      <h1>Una sesión.<br /><span>Todo conectado.</span></h1>
-      <p>Entra a tu partición y continúa donde lo dejaste. Ejecuta comandos en la consola
-        con tu usuario y sus permisos.</p>
+      <h1>Bienvenido.<br /><span>Inicia sesión aquí.</span></h1>
       <div className="session-features">
         <div><span className="feature-icon"><Icono nombre="consola" /></span>
           <span><strong>Consola sincronizada</strong><small>Tu usuario, en cada comando.</small></span></div>
